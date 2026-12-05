@@ -12242,8 +12242,18 @@ impl Database {
             if let Some(cap) = params.preview_cap {
                 let cap = cap as usize;
                 if entity.body_json.len() > cap {
-                    let extra = entity.body_json.len() - cap;
-                    let truncated = entity.body_json[..cap].to_string();
+                    // Hotfix (server #10): byte-indexed slicing panicked when
+                    // `cap` landed inside a multi-byte UTF-8 char ("end byte
+                    // index N is not a char boundary"), killing the tokio
+                    // worker and failing the request with HTTP 500. Floor the
+                    // cap to the nearest char boundary; `extra` counts from
+                    // the real preview end so the footer stays accurate.
+                    let mut end = cap.min(entity.body_json.len());
+                    while end > 0 && !entity.body_json.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let extra = entity.body_json.len() - end;
+                    let truncated = entity.body_json[..end].to_string();
                     let footer = format!(
                         "\n--truncated ({} more chars)-- full body: get_entity(\"{}\"). If large, delegate_to_subagent to read/extract it without polluting this context.",
                         extra, entity.id

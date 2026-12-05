@@ -1187,6 +1187,13 @@ class PerseusVaultProvider(MemoryProvider):
             res = self._client.call_tool(tool_name, call_args, timeout=20)
             if tool_name in ("perseus_vault_recall", "perseus_vault_recall_when",
                              "perseus_vault_semantic_search", "perseus_vault_context"):
+                if not res.get("ok"):
+                    # Observability: a failed call used to surface as a silent
+                    # {"success": false, "count": 0} — the server's error text
+                    # (e.g. the preview_cap byte-slice panic, HTTP 500) was
+                    # never logged. Log it so read failures are diagnosable.
+                    logger.warning("perseus-vault tool %s not ok: %s",
+                                   tool_name, (res.get("text") or "")[:300])
                 items = self._extract_items(res)
                 return json.dumps({
                     "success": res.get("ok", False),

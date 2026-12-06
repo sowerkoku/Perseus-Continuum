@@ -8738,14 +8738,18 @@ impl Database {
         }
         drop(stmt);
 
-        let mut items = Vec::with_capacity(raw_items.len());
+        // #882/#898 hotfix: batch the suppression probes — one IN-chunked
+        // tombstone pass + a single governance-sidecar open — instead of the
+        // per-entity probe: up to FTS_DRIVEN_MAX_MATCHES (512) candidates paid
+        // ~1500 SQL round-trips per recall (measured 13.7 s on a limit=5
+        // query; the #898 batched path was meant for recall but this loop
+        // kept the per-entity check). Ordering and suppression semantics are
+        // preserved by the batched filter; ranking and truncation unchanged.
+        let kept = self.filter_suppressed_with_conn(&conn, raw_items)?;
+        let mut items = Vec::with_capacity(kept.len());
         // #882: governance is applied before ranking/truncation. A suppressed
         // row must not consume a page slot or receive read-side effects.
-        for mut entity in raw_items {
-            if self.entity_suppressed_with_conn(&conn, &entity, now_ms())? {
-                continue;
-            }
-
+        for mut entity in kept {
             // #103: Apply preview cap with drill-down footer (BrainDB-inspired)
             if let Some(cap) = params.preview_cap {
                 let cap = cap as usize;

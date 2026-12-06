@@ -122,7 +122,11 @@ def get_hermes_home() -> Path:
 # enforced at runtime below (plugin_yaml_version consistency check).
 PLUGIN_VERSION = "0.4.2"            # must match the embedded PLUGIN_YAML below
 SUPPORTED_HERMES_MIN = "0.20.0"    # documented floor inherited from the 0.3.x line
-VERIFIED_HERMES_CEILING = "0.23.1" # highest Hermes version verified for this line
+# Highest Hermes version verified for this line. 0.23.4 verified 2026-12-05
+# by contract diff v0.23.1..v0.23.4 (NousResearch/hermes-agent): MemoryProvider
+# ABC, plugin_api.json, provider init kwargs and the provider-tool dispatch are
+# unchanged; the host itself re-validates the live contracts via G2/G3 below.
+VERIFIED_HERMES_CEILING = "0.23.4"
 
 
 def plugin_yaml_version() -> str:
@@ -137,7 +141,9 @@ def plugin_yaml_version() -> str:
 # D1 host-contract gate — fail-closed, runs BEFORE any prompt or write
 # ===========================================================================
 
-GATE_REQUIRED_VERSION = "0.23.1"
+# Hermes host versions this line is verified against (G1 below admits exactly
+# these; G2/G3 re-validate the live contracts against the installed host).
+GATE_REQUIRED_VERSIONS = ("0.23.1", "0.23.4")
 
 
 class HostContractError(RuntimeError):
@@ -616,10 +622,10 @@ def check_host_contract(host_root=None) -> str:
         raise HostContractError(
             f"installed host version is not unambiguously readable: "
             f"{version!r}")
-    if version != GATE_REQUIRED_VERSION:
+    if version not in GATE_REQUIRED_VERSIONS:
         raise HostContractError(
-            f"this line targets Hermes exactly {GATE_REQUIRED_VERSION}; "
-            f"installed host is {version}")
+            f"this line targets Hermes {' or '.join(GATE_REQUIRED_VERSIONS)} "
+            f"(verified hosts); installed host is {version}")
 
     # G2: spawn_context_thread importable from the real module
     try:

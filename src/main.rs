@@ -588,6 +588,48 @@ enum Commands {
         retention_days: Option<i64>,
     },
 
+    /// #1107: review pending trust-admission candidates without raw MCP
+    /// calls. list shows proposed candidates; approve/reject resolves them
+    /// through the governed path (handle_admission_decide). Global-scope
+    /// candidates (scope=global, empty workspace) require the reviewer to hold
+    /// the GLOBAL enforce authority manifest with memory.admission.review.
+    AdmissionReview {
+        /// SQLite database path
+        #[arg(long, default_value_t = default_db_path())]
+        db: String,
+        /// Path to AES-256-GCM encryption key file; falls back to the standard
+        /// key path when one exists.
+        #[arg(long)]
+        encryption_key: Option<String>,
+        /// Subcommand: list | approve | reject
+        #[arg(long, default_value_t = String::from("list"))]
+        action: String,
+        /// Candidate category (required for approve/reject)
+        #[arg(long)]
+        category: Option<String>,
+        /// Candidate key (required for approve/reject)
+        #[arg(long)]
+        key: Option<String>,
+        /// Scope: workspace (default) | global
+        #[arg(long, default_value_t = String::from("workspace"))]
+        scope: String,
+        /// Workspace hash (required when scope=workspace)
+        #[arg(long)]
+        workspace_hash: Option<String>,
+        /// Reviewer identity (transport-stamped requesting_agent_id)
+        #[arg(long)]
+        reviewer: Option<String>,
+        /// Review reason (required for approve/reject)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Rejection class: drop | block (required when action=reject)
+        #[arg(long)]
+        rejection_class: Option<String>,
+        /// List limit (proposed candidates to show)
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+    },
+
     /// #930: scheduled recall evaluation — durable eval history with
     /// regression alerts (nightly curation + midday eval). Subcommands:
     /// record (ingest a quality report + optional scorecard/maintain
@@ -956,6 +998,7 @@ impl Commands {
             | Commands::Reindex { db, .. }
             | Commands::Stats { db, .. }
             | Commands::OpRuns { db, .. }
+            | Commands::AdmissionReview { db, .. }
             | Commands::StateDigest { db, .. }
             | Commands::VaultExport { db, .. }
             | Commands::VaultImport { db, .. }
@@ -3452,6 +3495,111 @@ fn run() {
                             std::process::exit(1);
                         }
                     }
+                }
+            };
+            print_json(&out);
+        }
+        Some(Commands::AdmissionReview {
+            db: ref db_path,
+            ref encryption_key,
+            action,
+            category,
+            key,
+            scope,
+            workspace_hash,
+            reviewer,
+            reason,
+            rejection_class,
+            limit,
+        }) => {
+            let mut database = open_db_or_exit(db_path);
+            let encryption_key =
+                configured_encryption_key_for_database(&mut database, encryption_key.as_deref());
+            if let Some(ref key_file) = encryption_key {
+                if let Err(e) = database.set_encryption(key_file) {
+                    eprintln!("perseus-vault: encryption setup failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            let out = match action.as_str() {
+                "approve" | "reject" => {
+                    let category = category.clone().unwrap_or_else(|| {
+                        eprintln!("perseus-vault: admission-review {action} requires --category");
+                        std::process::exit(1);
+                    });
+                    let key = key.clone().unwrap_or_else(|| {
+                        eprintln!("perseus-vault: admission-review {action} requires --key");
+                        std::process::exit(1);
+                    });
+                    let reviewer = reviewer.clone().unwrap_or_else(|| {
+                        eprintln!("perseus-vault: admission-review {action} requires --reviewer");
+                        std::process::exit(1);
+                    });
+                    let reason = reason.clone().unwrap_or_else(|| {
+                        eprintln!("perseus-vault: admission-review {action} requires --reason");
+                        std::process::exit(1);
+                    });
+                    if action == "reject" && rejection_class.is_none() {
+                        eprintln!("perseus-vault: admission-review reject requires --rejection-class (drop|block)");
+                        std::process::exit(1);
+                    }
+                    let mut args = serde_json::json!({
+                        "category": category,
+                        "key": key,
+                        "scope": scope,
+                        "requesting_agent_id": reviewer,
+                        "decision": action,
+                        "reason": reason,
+                    });
+                    if scope != "global" {
+                        let ws = workspace_hash.clone().unwrap_or_else(|| {
+                            eprintln!("perseus-vault: admission-review {action} with scope=workspace requires --workspace-hash (or --scope global)");
+                            std::process::exit(1);
+                        });
+                        args["workspace_hash"] = serde_json::Value::String(ws);
+                    }
+                    if action == "reject" {
+                        args["rejection_class"] = serde_json::Value::String(
+                            rejection_class.clone().unwrap_or_default(),
+                        );
+                    }
+                    match tools::handle_admission_decide(&database, args) {
+                        Ok(text) => serde_json::json!({"ok": true, "result": text}),
+                        Err(e) => {
+                            eprintln!("perseus-vault: admission-review {action} failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "list" | _ => {
+                    let scan = match database.list_entities(
+                        0,
+                        (limit.saturating_mul(20)).max(1000),
+                        None,
+                        None,
+                        None,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("perseus-vault: admission-review list failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    };
+                    let candidates: Vec<serde_json::Value> = scan
+                        .iter()
+                        .filter(|e| e.status == "proposed")
+                        .take(limit.max(0) as usize)
+                        .map(|e| {
+                            serde_json::json!({
+                                "id": e.id,
+                                "category": e.category,
+                                "key": e.key,
+                                "workspace_hash": e.workspace_hash,
+                                "status": e.status,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({"count": candidates.len(), "candidates": candidates})
                 }
             };
             print_json(&out);

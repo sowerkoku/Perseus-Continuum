@@ -1842,11 +1842,25 @@ pub fn handle_admission_decide(db: &Database, args: Value) -> Result<String, Str
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
         .ok_or("admission_decide requires key")?;
-    let workspace_hash = args
-        .get("workspace_hash")
+    let scope = args
+        .get("scope")
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("admission_decide requires workspace_hash")?;
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !["", "workspace", "global"].contains(&scope.as_str()) {
+        return Err(format!("admission_decide unsupported scope: {scope}"));
+    }
+    // D3: global scope addresses the candidate in the empty (global) workspace;
+    // workspace scope requires an explicit non-empty workspace_hash.
+    let workspace_hash: &str = if scope == "global" {
+        ""
+    } else {
+        args.get("workspace_hash")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("admission_decide requires workspace_hash for workspace scope")?
+    };
     let reviewer = args
         .get("requesting_agent_id")
         .and_then(Value::as_str)
@@ -4387,6 +4401,14 @@ fn entity_has_authoritative_admission(db: &Database, entity: &Entity) -> Result<
         authorization_scope: admission.authorization_scope.clone(),
         ingestion_channel: admission.ingestion_channel.clone(),
         workspace_hash: admission.workspace_hash.clone(),
+        // D3: an empty workspace_hash is the global sentinel, so the re-bound
+        // request must carry scope=global to pass validate_request; a non-empty
+        // workspace keeps the default (workspace) scope.
+        scope: if admission.workspace_hash.is_empty() {
+            "global".to_string()
+        } else {
+            String::new()
+        },
         source_trust: "authoritative".to_string(),
         actor_kind: Some(actor_kind.clone()),
         actor_identity: Some(actor_identity.clone()),
@@ -4962,9 +4984,12 @@ fn require_strict_memory_capability(
             "{capability} requires a transport-authenticated requesting_agent_id"
         ));
     }
-    if workspace_hash.trim().is_empty() {
-        return Err(format!("{capability} requires a non-empty workspace_hash"));
-    }
+    // D3 scope: workspace_hash == "" is the GLOBAL sentinel. It is no longer
+    // rejected here; instead it falls through to the manifest checks below,
+    // which require the GLOBAL enforce authority manifest (explicit
+    // global-admin permission) for that agent — fail-closed when absent. A
+    // non-empty workspace_hash keeps the per-workspace manifest requirement
+    // unchanged, so the journal admission_source caller is unaffected.
     let permitted = db
         .require_memory_capability(requesting_agent_id, workspace_hash, capability)
         .map_err(|e| format!("{capability} authority lookup failed: {e}"))?;

@@ -987,7 +987,8 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
             "recorded_at_unix_ms": {"type": "integer"},
             "task_relevance_bps": {"type": "integer"},
             "instruction_bearing": {"type": "boolean"},
-            "contradicts_authoritative": {"type": "boolean"}
+            "contradicts_authoritative": {"type": "boolean"},
+            "scope": {"type": "string", "enum": ["workspace", "global"], "default": "workspace", "description": "D3 scope discriminator. 'global' addresses the candidate in the empty global workspace (requires workspace_hash='' and authorization_scope=''); needs explicit global-admin permission on the GLOBAL enforce authority manifest. 'workspace' (default) requires a non-empty workspace_hash."}
           }
         },
         "valid_from_unix_ms": {
@@ -5108,17 +5109,22 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
       "properties": {
         "category": {"type": "string", "minLength": 1, "description": "Candidate entity category"},
         "key": {"type": "string", "minLength": 1, "description": "Candidate entity key"},
-        "workspace_hash": {"type": "string", "minLength": 1, "description": "Exact non-empty workspace scope of the candidate"},
+        "scope": {"type": "string", "enum": ["workspace", "global"], "default": "workspace", "description": "D3 scope discriminator. 'global' addresses the candidate in the empty global workspace and requires the memory.admission.review capability on the GLOBAL enforce authority manifest (explicit global-admin permission); 'workspace' (default) requires workspace_hash."},
+        "workspace_hash": {"type": "string", "description": "Exact workspace scope of the candidate. Required when scope=workspace (or omitted); must be empty/omitted when scope=global."},
         "requesting_agent_id": {"type": "string", "minLength": 1, "description": "Operator/reviewer identity stamped into the audit event"},
         "decision": {"type": "string", "enum": ["approve", "reject"]},
         "rejection_class": {"type": "string", "enum": ["drop", "block"], "description": "Required when decision=reject"},
         "reason": {"type": "string", "minLength": 1, "description": "Bounded non-empty review reason; the response stores only its SHA-256"}
       },
-      "required": ["category", "key", "workspace_hash", "requesting_agent_id", "decision", "reason"],
+      "required": ["category", "key", "requesting_agent_id", "decision", "reason"],
       "allOf": [
         {
           "if": {"properties": {"decision": {"const": "reject"}}},
           "then": {"required": ["rejection_class"]}
+        },
+        {
+          "if": {"not": {"properties": {"scope": {"const": "global"}}, "required": ["scope"]}},
+          "then": {"required": ["workspace_hash"]}
         }
       ]
     },

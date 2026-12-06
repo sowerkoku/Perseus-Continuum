@@ -81,6 +81,12 @@ pub struct AdmissionRequest {
     pub actor_identity: Option<String>,
     #[serde(default)]
     pub validated: bool,
+    /// Explicit scope discriminator (D3). "" / "workspace" = workspace-scoped
+    /// (strict non-empty workspace_hash + authorization_scope). "global" =
+    /// global scope, which requires BOTH fields empty (the empty pair is the
+    /// global sentinel). Defaults to "" so pre-scope requests stay workspace.
+    #[serde(default)]
+    pub scope: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,11 +136,23 @@ impl AdmissionEvidence {
         }
         for (label, value) in [
             ("source_identity", self.source_identity.as_str()),
-            ("authorization_scope", self.authorization_scope.as_str()),
             ("ingestion_channel", self.ingestion_channel.as_str()),
-            ("workspace_hash", self.workspace_hash.as_str()),
         ] {
             validate_identifier(label, value)?;
+        }
+        // D3: global-scope evidence carries the empty workspace/authorization
+        // sentinel (only produced by a scope:"global" request, which
+        // validate_request gates); workspace-scope evidence keeps the strict
+        // non-empty identifier rule. The empty pair must be consistent.
+        if self.workspace_hash.is_empty() {
+            if !self.authorization_scope.is_empty() {
+                return Err(
+                    "global evidence requires empty authorization_scope".to_string(),
+                );
+            }
+        } else {
+            validate_identifier("workspace_hash", &self.workspace_hash)?;
+            validate_identifier("authorization_scope", &self.authorization_scope)?;
         }
         if self.reason_codes.is_empty() || self.reason_codes.len() > 16 {
             return Err("reason_codes must contain between 1 and 16 entries".to_string());
@@ -347,14 +365,29 @@ pub fn evaluate(request: &AdmissionRequest) -> Result<AdmissionEvidence, String>
 
 fn validate_request(request: &AdmissionRequest) -> Result<(), String> {
     validate_sha256("record_digest", &request.record_digest)?;
+    if !["", "workspace", "global"].contains(&request.scope.as_str()) {
+        return Err(format!("unsupported admission scope: {}", request.scope));
+    }
+    let global = request.scope == "global";
     for (label, value) in [
         ("source_identity", request.source_identity.as_str()),
-        ("authorization_scope", request.authorization_scope.as_str()),
         ("ingestion_channel", request.ingestion_channel.as_str()),
-        ("workspace_hash", request.workspace_hash.as_str()),
         ("source_trust", request.source_trust.as_str()),
     ] {
         validate_identifier(label, value)?;
+    }
+    if global {
+        // D3: global scope uses the empty workspace/authorization sentinel and
+        // is exempt from the non-empty identifier rule for those two fields.
+        if !request.workspace_hash.is_empty() {
+            return Err("global scope requires empty workspace_hash".to_string());
+        }
+        if !request.authorization_scope.is_empty() {
+            return Err("global scope requires empty authorization_scope".to_string());
+        }
+    } else {
+        validate_identifier("authorization_scope", &request.authorization_scope)?;
+        validate_identifier("workspace_hash", &request.workspace_hash)?;
     }
     if !["untrusted", "trusted", "authoritative"].contains(&request.source_trust.as_str()) {
         return Err(format!(
@@ -527,6 +560,7 @@ mod tests {
             authorization_scope: "workspace-a".to_string(),
             ingestion_channel: "connector-email".to_string(),
             workspace_hash: "workspace-a".to_string(),
+            scope: String::new(),
             source_trust: trust.to_string(),
             valid_from_unix_ms: 100,
             recorded_at_unix_ms: 110,
@@ -538,6 +572,78 @@ mod tests {
             actor_identity: Some("email-42".to_string()),
             validated: trust == "authoritative",
         }
+    }
+
+    /// D3: a global-scope request carries the empty workspace/authorization
+    /// sentinel and scope="global".
+    fn global_request(trust: &str) -> AdmissionRequest {
+        AdmissionRequest {
+            record_digest: digest("record"),
+            source_identity: "operator-1".to_string(),
+            authorization_scope: String::new(),
+            ingestion_channel: "hermes-provider".to_string(),
+            workspace_hash: String::new(),
+            scope: "global".to_string(),
+            source_trust: trust.to_string(),
+            valid_from_unix_ms: 100,
+            recorded_at_unix_ms: 110,
+            task_relevance_bps: 9000,
+            instruction_bearing: false,
+            contradicts_authoritative: false,
+            source_event_id: (trust == "authoritative").then(|| "event-global".to_string()),
+            actor_kind: Some("assistant".to_string()),
+            actor_identity: Some("operator-1".to_string()),
+            validated: trust == "authoritative",
+        }
+    }
+
+    #[test]
+    fn global_scope_authoritative_is_admitted_in_empty_workspace() {
+        let evidence = evaluate(&global_request("authoritative")).unwrap();
+        assert_eq!(evidence.outcome, "admitted");
+        assert!(evidence.authoritative);
+        assert!(evidence.durable);
+        assert_eq!(evidence.workspace_hash, "");
+        assert_eq!(evidence.authorization_scope, "");
+        assert!(evidence.validate().is_ok());
+    }
+
+    #[test]
+    fn global_scope_trusted_is_pending_approval() {
+        let evidence = evaluate(&global_request("trusted")).unwrap();
+        assert_eq!(evidence.outcome, "proposed");
+        assert_eq!(
+            evidence.outcome_class().unwrap(),
+            AdmissionOutcomeClass::PendingApproval
+        );
+        assert_eq!(evidence.workspace_hash, "");
+        assert!(evidence.validate().is_ok());
+    }
+
+    #[test]
+    fn global_scope_rejects_non_empty_workspace() {
+        let mut input = global_request("authoritative");
+        input.workspace_hash = "workspace-a".to_string();
+        // scope=global with a non-empty workspace is inconsistent -> rejected.
+        assert!(evaluate(&input).is_err());
+    }
+
+    #[test]
+    fn global_scope_rejects_non_empty_authorization_scope() {
+        let mut input = global_request("authoritative");
+        input.authorization_scope = "workspace-a".to_string();
+        assert!(evaluate(&input).is_err());
+    }
+
+    #[test]
+    fn workspace_scope_still_requires_non_empty_workspace() {
+        // regression: a workspace-scoped request (scope="") must NOT carry an
+        // empty workspace_hash — the global sentinel is only valid with
+        // scope="global".
+        let mut input = request("authoritative");
+        input.workspace_hash = String::new();
+        input.authorization_scope = String::new();
+        assert!(evaluate(&input).is_err());
     }
 
     #[test]

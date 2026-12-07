@@ -441,10 +441,17 @@ pub(crate) fn admission_source_attestation_payload(
     if requesting_agent_id.trim().is_empty() {
         return Err("admission_source attestation requires requesting_agent_id".to_string());
     }
+    // workspace_hash may be empty for GLOBAL scope (D3): "" is the global
+    // marker. It must still be present as a string; the other fields stay
+    // strictly non-empty.
+    let workspace_hash = object
+        .get("workspace_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "admission_source attestation requires evaluated.workspace_hash".to_string())?;
     Ok(json!({
         "record_digest": field("record_digest")?,
         "source_identity": field("source_identity")?,
-        "workspace_hash": field("workspace_hash")?,
+        "workspace_hash": workspace_hash,
         "actor_kind": field("actor_kind")?,
         "actor_identity": field("actor_identity")?,
         "requesting_agent_id": requesting_agent_id,

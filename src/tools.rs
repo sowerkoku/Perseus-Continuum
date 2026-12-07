@@ -25294,6 +25294,81 @@ mod tests {
         );
     }
 
+    // D3 (#1107 global scope): a GLOBAL-admin authority manifest (workspace="")
+    // is creatable, and authorizes a global-scope admission_decide over a
+    // workspace-less candidate. End-to-end: manifest -> trusted global candidate
+    // (pending_approval) -> global approve -> admitted.
+    #[test]
+    fn global_admin_manifest_enables_global_admission_decide() {
+        let (db, path) = temp_db();
+        db.agent_upsert("global-reviewer", "Global reviewer", 2, "test")
+            .unwrap();
+        db.authority_set(
+            &crate::models::AuthorityManifestInput {
+                agent_id: "global-reviewer".to_string(),
+                workspace_hash: "".to_string(),
+                allowed_capabilities: vec!["memory.admission.review".to_string()],
+                approval_required_capabilities: Vec::new(),
+                scope_anchors: vec!["global".to_string()],
+                approver_principals: Vec::new(),
+                allowed_inbound_principals: Vec::new(),
+                permitted_external_ref_prefixes: Vec::new(),
+                max_parallel_actions: 1,
+                mode: "enforce".to_string(),
+                expires_at_unix_ms: None,
+                capability_constraints_json: "{}".to_string(),
+            },
+            "operator",
+        )
+        .expect("global-admin manifest (workspace=\"\") must be creatable under D3");
+        // A workspace-less candidate with a trusted global envelope -> pending_approval.
+        let body = r#"{"content":"global cross-cutting operational rule"}"#;
+        handle_remember(
+            &db,
+            json!({
+                "category": "convention",
+                "key": "global-rule",
+                "workspace_hash": "",
+                "agent_id": "writer",
+                "actor_kind": "assistant",
+                "body_json": body,
+                "admission": {
+                    "record_digest": crate::trust_admission::digest_text(body),
+                    "source_identity": "global-source",
+                    "authorization_scope": "",
+                    "ingestion_channel": "review-fixture",
+                    "workspace_hash": "",
+                    "source_trust": "trusted",
+                    "scope": "global",
+                    "valid_from_unix_ms": 100,
+                    "recorded_at_unix_ms": 110,
+                    "task_relevance_bps": 9000
+                },
+                "skip_dedup": true
+            }),
+        )
+        .expect("global pending-approval candidate");
+        // Global-scope admission_decide, authorized by the global-admin manifest.
+        let result = handle_admission_decide(
+            &db,
+            json!({
+                "category": "convention",
+                "key": "global-rule",
+                "scope": "global",
+                "requesting_agent_id": "global-reviewer",
+                "decision": "approve",
+                "reason": "global admin approved the cross-cutting rule"
+            }),
+        )
+        .expect("global admission_decide must succeed with a global-admin manifest");
+        // The transition materialized the entity (else admission_decide returns Err);
+        // the result must be well-formed JSON.
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("admission_decide result must be valid JSON");
+        assert!(!parsed.is_null(), "admission_decide result must not be null");
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn admission_decide_records_failed_completion_after_completion_write_error() {
         let (db, _path) = temp_db();

@@ -16841,13 +16841,13 @@ impl Database {
         if input.agent_id.trim().is_empty() {
             return Err("authority manifest requires a non-empty agent_id".into());
         }
-        if input.workspace_hash.trim().is_empty() {
-            // The authority regime is per-workspace by design: a manifest must
-            // name the exact workspace it governs. Empty ("global") scope is
-            // valid for memory entities but NOT for authority manifests, so
-            // fail loudly with the reason instead of a generic shape error.
-            return Err("authority manifest requires a non-empty workspace_hash (authority is per-workspace; empty/global scope is not valid for manifests)".into());
-        }
+        // Authority manifests are per-workspace, with one deliberate exception
+        // (D3): the GLOBAL sentinel (workspace_hash == "") designates a
+        // global-admin manifest that governs cross-workspace / workspace-less
+        // memory (e.g. global admission review). A non-empty workspace_hash
+        // keeps the per-workspace regime unchanged. Global-admin manifests are
+        // powerful by design; their creation stays behind the Admin-scoped
+        // authority_set tool.
         if !matches!(input.mode.as_str(), "shadow" | "enforce") {
             return Err("authority manifest mode must be shadow or enforce".into());
         }

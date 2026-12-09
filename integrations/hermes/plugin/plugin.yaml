@@ -1,0 +1,6 @@
+name: perseus-vault
+version: "0.5.0"
+description: "Perseus Vault memory provider via MCP HTTP — persistent, cross-session knowledge with semantic search and bi-temporal queries"
+author: "Perseus Computing"
+cli_commands:
+  - perseus-vault

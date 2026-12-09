@@ -966,7 +966,7 @@ fn default_extract_strategy() -> String {
 
 // ─── Tool handlers ──────────────────────────────────────────────
 
-fn canonical_admission_body_digest(body: &str) -> Result<String, String> {
+pub(crate) fn canonical_admission_body_digest(body: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(body)
         .map_err(|e| format!("admission body canonicalization failed: {e}"))?;
     let canonical = serde_json::to_string(&value)
@@ -974,7 +974,7 @@ fn canonical_admission_body_digest(body: &str) -> Result<String, String> {
     Ok(crate::trust_admission::digest_text(&canonical))
 }
 
-fn admission_source_binding_hash(
+pub(crate) fn admission_source_binding_hash(
     record_digest: &str,
     source_identity: &str,
     workspace_hash: &str,
@@ -1296,6 +1296,42 @@ pub fn handle_remember(db: &Database, args: Value) -> Result<String, String> {
     let is_imported_provenance = body_value["origin"]["memory_kind"]
         .as_str()
         .is_some_and(|kind| kind == "imported");
+
+    // #AUTOAUTH: opt-in server-minted admission for authenticated MCP sessions
+    // (PERSEUS_VAULT_ADMISSION_AUTOAUTHENTICATED=1, default OFF). When enabled
+    // and the write carries a transport-stamped identity, the server mints the
+    // admission_source event itself and synthesizes the authoritative envelope;
+    // the write then flows through the identical governed path as a client
+    // envelope. Denials are logged (autoauth_denied) and fall back to the
+    // legacy proposed flow with an explicit reason — never a silent success.
+    let mut autoauth_denial: Option<String> = None;
+    if a.admission.is_none()
+        && !is_imported_provenance
+        && !a.requesting_agent_id.trim().is_empty()
+        && crate::autoauth::enabled()
+    {
+        match crate::autoauth::mint_admission_request(db, &mut a, &body) {
+            Ok(request) => {
+                a.admission = Some(request);
+            }
+            Err(reason) => {
+                eprintln!(
+                    "perseus-vault: autoauth_denied reason={} session={} category={} key={} workspace={} outcome=proposed",
+                    reason,
+                    a.requesting_agent_id,
+                    a.category,
+                    a.key,
+                    if a.workspace_hash.trim().is_empty() {
+                        "-"
+                    } else {
+                        &a.workspace_hash
+                    },
+                );
+                autoauth_denial = Some(reason);
+            }
+        }
+    }
+
     let mut verified_admission = false;
     let (admission_evidence, provenance) = if let Some(ref request) = a.admission {
         if let Some(actor_identity) = request.actor_identity.as_deref() {
@@ -1404,10 +1440,14 @@ pub fn handle_remember(db: &Database, args: Value) -> Result<String, String> {
         } else {
             a.actor_kind.as_str()
         };
+        let denial_reason = match autoauth_denial.as_deref() {
+            Some(reason) => format!("autoauth_denied:{reason}"),
+            None => "missing_admission_envelope".to_string(),
+        };
         let provenance = json!({
             "state": "proposed",
             "requires_review": true,
-            "reason": "missing_admission_envelope",
+            "reason": denial_reason,
             "record_digest": crate::trust_admission::digest_text(&body),
             "actor": {"kind": actor_kind, "identity": a.agent_id},
             "workspace_hash": a.workspace_hash,
@@ -4881,7 +4921,7 @@ pub fn handle_demote(db: &Database, args: Value) -> Result<String, String> {
     Ok(reviewable_write_result(demoted, "demotion").to_string())
 }
 
-fn hash_only_public_journal_payload(value: &Value) -> String {
+pub(crate) fn hash_only_public_journal_payload(value: &Value) -> String {
     json!({
         "redacted": true,
         "sha256": crate::trust_admission::digest_text(&value.to_string()),

@@ -1,4 +1,5 @@
 mod anchor_expansion;
+mod autoauth;
 mod beliefs;
 mod capture;
 mod claim_card;

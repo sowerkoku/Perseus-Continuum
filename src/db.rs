@@ -777,7 +777,6 @@ pub struct Database {
     /// mode zeroes web/LLM/embedding/connectors before this is captured), so
     /// the deployment profile describes runtime state, not config intent.
     deployment_ctx: crate::deployment_profile::DeploymentContext,
-    #[allow(dead_code)]
     embedding_config: crate::embedding::EmbeddingConfig,
     embedding_cache: std::sync::Mutex<EmbeddingCache>,
     connectors: Vec<Box<dyn Connector>>,
@@ -1816,7 +1815,6 @@ impl Database {
     }
 
     /// Returns true if encryption is enabled.
-    #[allow(dead_code)]
     pub fn encryption_enabled(&self) -> bool {
         self.encryption.is_some()
     }
@@ -2528,7 +2526,6 @@ impl Database {
     /// `store_embedding_with_conn` instead: drawing a second pooled connection
     /// while one is held deadlock-collapses the pool at >= pool-size
     /// concurrency (#397).
-    #[allow(dead_code)]
     pub fn store_embedding(
         &self,
         id: &str,
@@ -35210,15 +35207,16 @@ pub(crate) mod tests {
             "should name agent_id: {err}"
         );
         base.agent_id = "agent-aar-set".to_string();
+        // D3 (2605119): an empty workspace_hash is now the GLOBAL-admin sentinel,
+        // not an error. authority_set accepts it (global-admin creation stays
+        // behind the Admin-scoped tool layer). Assert the sentinel is preserved.
         base.workspace_hash = "".to_string();
-        let err = db.authority_set(&base, "admin").unwrap_err().to_string();
-        assert!(
-            err.to_string().contains("workspace_hash"),
-            "should name workspace_hash: {err}"
-        );
-        assert!(
-            err.to_string().contains("per-workspace"),
-            "should explain the per-workspace regime: {err}"
+        let manifest = db
+            .authority_set(&base, "admin")
+            .expect("global sentinel must be accepted (D3)");
+        assert_eq!(
+            manifest.workspace_hash, "",
+            "global sentinel preserved"
         );
         let _ = std::fs::remove_file(&path);
     }

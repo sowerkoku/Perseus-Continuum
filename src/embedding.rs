@@ -23,7 +23,6 @@ static BUNDLED_TOKENIZER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/toke
 #[derive(Clone)]
 pub struct EmbeddingConfig {
     /// Whether local embeddings are enabled.
-    #[allow(dead_code)]
     pub enabled: bool,
     /// Path to the ONNX model file (used only when `bundled` is false).
     #[allow(dead_code)]

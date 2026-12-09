@@ -11,7 +11,7 @@ use axum::{
     middleware::{self, Next},
     response::{
         sse::{Event, Sse},
-        Json, Response,
+        Response,
     },
     routing::{get, post},
     Router,
@@ -60,7 +60,6 @@ pub fn init_transport_state(db: Arc<Database>) {
 #[derive(Debug, Deserialize)]
 struct MessageParams {
     #[serde(default)]
-    #[allow(dead_code)]
     session_id: Option<String>,
 }
 
@@ -162,32 +161,83 @@ fn get_state() -> Result<&'static TransportState, StatusCode> {
 }
 
 /// Handle POST /message — JSON-RPC request → JSON-RPC response.
+///
+/// Multi-session (Streamable HTTP): each MCP session is tracked by its
+/// `Mcp-Session-Id`. On `initialize` the server mints a fresh id and returns it
+/// in the `Mcp-Session-Id` response header; every other method must carry that
+/// header, and an unknown/expired id yields a re-initialize hint so the client
+/// can re-negotiate after a server restart. Distinct sessions (e.g. two Hermes
+/// hosts) coexist, each keeping the identity captured at its own initialize.
 async fn handle_message(
     Query(params): Query<MessageParams>,
+    headers: axum::http::HeaderMap,
     axum::Json(request): axum::Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let req: JsonRpcRequest = match serde_json::from_value(request) {
         Ok(r) => r,
         Err(e) => {
-            return Ok(Json(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {"code": -32700, "message": format!("Parse error: {}", e)}
-            })));
+            return Ok(json_response(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32700, "message": format!("Parse error: {}", e)}
+                }),
+                None,
+            ));
         }
     };
 
     let state = get_state()?;
+
+    // Mcp-Session-Id from the request header (case-insensitive lookup). Absent
+    // until the client has completed an initialize handshake.
+    let req_session_id: Option<String> = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let is_initialize = req.method == "initialize";
+
+    // initialize mints a fresh session id (the response header carries it); any
+    // other method must present an existing one. A non-initialize request with
+    // no header is rejected up front with a re-initialize hint.
+    let session_id: String = if is_initialize {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        match req_session_id {
+            Some(sid) => sid,
+            None => {
+                return Ok(json_response(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id.clone().unwrap_or(Value::Null),
+                        "error": {"code": -32001, "message": "Missing Mcp-Session-Id; send initialize first"}
+                    }),
+                    None,
+                ));
+            }
+        }
+    };
+    let emit_session_header = is_initialize;
+
     // #210: the handler is blocking and can make synchronous LLM round-trips
     // (perseus_vault_ask / perseus_vault_synthesize), so run it on the blocking thread pool to
     // keep the Tokio async workers (SSE streams, connection accept) free (#217).
     // No locks: the DB checks out its own pooled connection and MCPState's
-    // `initialized` is atomic, so concurrent requests run in parallel.
+    // session registry is a mutex, so concurrent requests run in parallel.
+    let handler_sid = session_id.clone();
     let response = tokio::task::spawn_blocking(move || {
-        mcp::handle_request(&req, &state.mcp_state, &state.db)
+        mcp::handle_request_http(&req, &state.mcp_state, &state.db, &handler_sid)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let header_sid = if emit_session_header {
+        Some(session_id.as_str())
+    } else {
+        None
+    };
 
     match response {
         Some(resp) => {
@@ -195,13 +245,32 @@ async fn handle_message(
                 let resp_str = serde_json::to_string(&resp).unwrap_or_default();
                 let _ = state.sse_tx.send(resp_str);
             }
-            Ok(Json(
-                serde_json::to_value(resp)
-                    .unwrap_or(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Serialization error"}})),
+            Ok(json_response(
+                serde_json::to_value(resp).unwrap_or(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Serialization error"}})),
+                header_sid,
             ))
         }
-        None => Ok(Json(json!({"jsonrpc": "2.0", "id": null, "result": null}))),
+        None => Ok(json_response(
+            json!({"jsonrpc": "2.0", "id": null, "result": null}),
+            header_sid,
+        )),
     }
+}
+
+/// Build a JSON HTTP response, optionally attaching the `Mcp-Session-Id` header
+/// (set on a successful `initialize` so the client can reuse the session).
+fn json_response(body: Value, session_id: Option<&str>) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(sid) = session_id {
+        if let Ok(value) = header::HeaderValue::from_str(sid) {
+            builder = builder.header("mcp-session-id", value);
+        }
+    }
+    builder
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(axum::body::Body::from("{}")))
 }
 
 /// Handle GET /sse — Server-Sent Events stream.

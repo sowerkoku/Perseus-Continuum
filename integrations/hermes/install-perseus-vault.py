@@ -778,6 +778,7 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import unicodedata
@@ -2249,6 +2250,31 @@ class MCPClient:
         self.url = url
         self.token = token
         self.next_id = 1
+        # Mcp-Session-Id captured from the initialize response and replayed on
+        # every later request, so the server attributes this connection to its
+        # own session (multi-session). Empty until initialize() succeeds.
+        self.session_id = ""
+
+    @staticmethod
+    def _agent_suffix() -> str:
+        """Per-host identity suffix. Explicit PERSEUS_VAULT_AGENT_SUFFIX wins;
+        falls back to the hostname so two Hermes hosts get distinct vault
+        identities without depending on IP changes."""
+        suffix = os.environ.get("PERSEUS_VAULT_AGENT_SUFFIX", "").strip()
+        if not suffix:
+            try:
+                suffix = socket.gethostname().strip()
+            except OSError:
+                suffix = ""
+        return suffix
+
+    def _client_info(self) -> dict:
+        """clientInfo with the per-host suffix appended to the agent name."""
+        info = dict(self.CLIENT_INFO)
+        suffix = self._agent_suffix()
+        if suffix:
+            info["name"] = f"{info['name']}-{suffix}"
+        return info
 
     def _request(self, method: str, params: dict | None = None,
                  timeout: float = 30.0) -> dict:
@@ -2258,18 +2284,26 @@ class MCPClient:
             message["params"] = params
 
         data = json.dumps(message).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(
             self.url,
             data=data,
             method="POST",
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                # The server assigns Mcp-Session-Id on initialize; capture it
+                # (header lookup is case-insensitive) so later requests replay it.
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self.session_id = sid.strip()
                 body = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
@@ -2292,7 +2326,7 @@ class MCPClient:
             {
                 "protocolVersion": self.PROTOCOL,
                 "capabilities": {},
-                "clientInfo": self.CLIENT_INFO,
+                "clientInfo": self._client_info(),
             },
         )
 
@@ -2306,6 +2340,21 @@ class MCPClient:
         raw = self._request("tools/call",
                             {"name": name, "arguments": arguments or {}},
                             timeout=timeout)
+        # Stale/missing-session guard: the server rejects an unknown or absent
+        # Mcp-Session-Id with -32001 (e.g. after a restart). Re-negotiate once --
+        # re-initialize and replay the call under the fresh session; if
+        # re-negotiation fails, fall through and surface the original error.
+        err = raw.get("error") or {}
+        msg = str(err.get("message", "")).lower()
+        if err.get("code") == -32001 and ("session" in msg or "initialize" in msg):
+            self.session_id = ""
+            try:
+                self.initialize()
+                raw = self._request("tools/call",
+                                    {"name": name, "arguments": arguments or {}},
+                                    timeout=timeout)
+            except RuntimeError:
+                pass
         if "error" in raw:
             return {"ok": False, "text": json.dumps(raw["error"]), "data": None}
         result = raw.get("result", {}) or {}
@@ -3562,6 +3611,9 @@ class MCPClient:
         self.url = url
         self.token = token
         self.next_id = 1
+        # Mcp-Session-Id captured from the initialize response and replayed on
+        # every later request (multi-session). Empty until initialize() succeeds.
+        self.session_id = ""
 
     def _request(self, method: str, params: dict | None = None) -> dict:
         import urllib.error
@@ -3572,18 +3624,26 @@ class MCPClient:
         if params is not None:
             message["params"] = params
         data = json.dumps(message).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
         req = urllib.request.Request(
             self.url,
             data=data,
             method="POST",
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
+                # Capture the session id the server assigns on initialize so
+                # later requests replay it (multi-session).
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self.session_id = sid.strip()
                 body = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")

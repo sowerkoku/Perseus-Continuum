@@ -229,6 +229,22 @@ pub struct MCPState {
     /// exact workspace binding; legacy unbound single-agent behavior remains
     /// available only when this explicit deployment gate is off.
     pub strict_scope: bool,
+    /// Multi-session registry for the HTTP Streamable transport. Each
+    /// `initialize` inserts an entry keyed by the `Mcp-Session-Id` the server
+    /// generated, carrying the clientInfo.name identity captured for that
+    /// session. Lets multiple agents (e.g. two Hermes hosts) hold concurrent
+    /// sessions without the global single-session gate rejecting the second
+    /// `initialize`. The global fields above remain the stdio/default path.
+    pub sessions: std::sync::Mutex<std::collections::HashMap<String, SessionEntry>>,
+}
+
+/// One MCP session tracked by the HTTP Streamable transport.
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    /// Identity captured from `initialize.clientInfo.name` (empty when the
+    /// client sent none → unscoped). Stamped as `requesting_agent_id` on every
+    /// tool call belonging to this session.
+    pub agent_id: String,
 }
 
 impl MCPState {
@@ -247,6 +263,7 @@ impl MCPState {
             initialized: std::sync::atomic::AtomicBool::new(false),
             session_agent_id: std::sync::RwLock::new(String::new()),
             strict_scope,
+            sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -546,10 +563,72 @@ pub fn run_server(db: std::sync::Arc<Database>) {
     }
 }
 
+/// stdio / default single-session entry point. Preserves the pre-existing
+/// behavior exactly: the global `initialized` gate + `session_agent_id` slot.
 pub fn handle_request(
     req: &JsonRpcRequest,
     state: &MCPState,
     db: &Database,
+) -> Option<JsonRpcResponse> {
+    handle_request_impl(req, state, db, None)
+}
+
+/// HTTP Streamable multi-session entry point. `session_id` is the
+/// `Mcp-Session-Id` carried by this request: for `initialize` it is the
+/// freshly generated id the transport will emit as the response header; for
+/// every other method it must already exist in `state.sessions`.
+pub fn handle_request_http(
+    req: &JsonRpcRequest,
+    state: &MCPState,
+    db: &Database,
+    session_id: &str,
+) -> Option<JsonRpcResponse> {
+    handle_request_impl(req, state, db, Some(session_id))
+}
+
+/// Resolve the effective session identity for a tool request and authorize it.
+///
+/// Returns `Ok(agent_id)` — the identity to stamp as `requesting_agent_id` —
+/// or `Err(error_response)` when the request must be rejected. For the HTTP
+/// path the session must exist in `state.sessions` (a missing/expired id yields
+/// a re-initialize hint so the client can re-negotiate). For the stdio/global
+/// path the pre-existing `initialized` gate applies unchanged.
+fn effective_identity(
+    state: &MCPState,
+    http_session_id: Option<&str>,
+    id: &Option<Value>,
+) -> Result<String, JsonRpcResponse> {
+    match http_session_id {
+        Some(sid) => match state.sessions.lock() {
+            Ok(map) => match map.get(sid) {
+                Some(entry) => Ok(entry.agent_id.clone()),
+                None => Err(error_response(
+                    id.clone(),
+                    -32001,
+                    "Session not found or expired; re-initialize",
+                )),
+            },
+            Err(_) => Err(error_response(id.clone(), -32603, "session registry lock poisoned")),
+        },
+        None => {
+            if state.initialized.load(std::sync::atomic::Ordering::Relaxed) {
+                Ok(state
+                    .session_agent_id
+                    .read()
+                    .map(|s| s.clone())
+                    .unwrap_or_default())
+            } else {
+                Err(error_response(id.clone(), -32002, "Not initialized"))
+            }
+        }
+    }
+}
+
+fn handle_request_impl(
+    req: &JsonRpcRequest,
+    state: &MCPState,
+    db: &Database,
+    http_session_id: Option<&str>,
 ) -> Option<JsonRpcResponse> {
     let id = req.id.clone();
 
@@ -563,17 +642,59 @@ pub fn handle_request(
 
     match req.method.as_str() {
         "initialize" => {
-            if state
-                .initialized
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
-            {
-                return Some(error_response(
-                    id,
-                    -32002,
-                    "Already initialized; session identity cannot be replaced",
-                ));
+            // #684: capture the client's identity from the handshake so
+            // subsequent tool calls can be attributed/visibility-scoped. MCP
+            // clientInfo.name (e.g. the agent's name); sanitized to a bounded
+            // token. Absent clientInfo → stays empty → unscoped.
+            let client_agent_id: String = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("clientInfo"))
+                .and_then(|c| c.get("name"))
+                .and_then(|n| n.as_str())
+                .map(|name| {
+                    name.trim()
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                        .take(128)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            match http_session_id {
+                Some(sid) => {
+                    // HTTP Streamable multi-session: register a fresh session
+                    // keyed by the Mcp-Session-Id the transport generated. The
+                    // global single-session gate does not apply here — distinct
+                    // sessions coexist (e.g. two Hermes hosts), each keeping the
+                    // identity captured at its own initialize.
+                    let entry = SessionEntry {
+                        agent_id: client_agent_id,
+                    };
+                    if let Ok(mut map) = state.sessions.lock() {
+                        map.insert(sid.to_string(), entry);
+                    }
+                }
+                None => {
+                    // stdio / default single-session: keep the pre-existing
+                    // global gate (#1114) + the global identity slot.
+                    if state
+                        .initialized
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        return Some(error_response(
+                            id,
+                            -32002,
+                            "Already initialized; session identity cannot be replaced",
+                        ));
+                    }
+                    if let Ok(mut slot) = state.session_agent_id.write() {
+                        *slot = client_agent_id;
+                    }
+                }
             }
-            let response = JsonRpcResponse {
+
+            Some(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id,
                 result: Some(json!({
@@ -593,29 +714,7 @@ pub fn handle_request(
                     }
                 })),
                 error: None,
-            };
-            // #684: capture the client's identity from the handshake so
-            // subsequent tool calls can be attributed/visibility-scoped. MCP
-            // clientInfo.name (e.g. the agent's name); sanitized to a bounded
-            // token. Absent clientInfo → stays empty → unscoped.
-            if let Some(name) = req
-                .params
-                .as_ref()
-                .and_then(|p| p.get("clientInfo"))
-                .and_then(|c| c.get("name"))
-                .and_then(|n| n.as_str())
-            {
-                let sanitized: String = name
-                    .trim()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
-                    .take(128)
-                    .collect();
-                if let Ok(mut slot) = state.session_agent_id.write() {
-                    *slot = sanitized;
-                }
-            }
-            Some(response)
+            })
         }
 
         "notifications/initialized" => {
@@ -624,16 +723,19 @@ pub fn handle_request(
         }
 
         "tools/list" => {
-            if !state.initialized.load(std::sync::atomic::Ordering::Relaxed) {
-                return Some(error_response(id, -32002, "Not initialized"));
+            if let Err(err) = effective_identity(state, http_session_id, &id) {
+                return Some(err);
             }
             Some(list_tools(id))
         }
 
         "tools/call" => {
-            if !state.initialized.load(std::sync::atomic::Ordering::Relaxed) {
-                return Some(error_response(id, -32002, "Not initialized"));
-            }
+            // Resolve + authorize the effective session identity once; it is
+            // stamped as requesting_agent_id below and gates admission tools.
+            let effective_agent = match effective_identity(state, http_session_id, &id) {
+                Ok(agent) => agent,
+                Err(err) => return Some(err),
+            };
 
             let params = match &req.params {
                 Some(p) => p,
@@ -724,16 +826,15 @@ pub fn handle_request(
             // to pass it. #855: the transport-captured host identity is
             // AUTHORITATIVE — a caller-supplied `requesting_agent_id`
             // (model-forged or empty) is overwritten, never trusted, so no
-            // model can claim another agent's identity.
-            if let Ok(sid) = state.session_agent_id.read() {
-                if let Some(obj) = tool_args.as_object_mut() {
-                    if sid.trim().is_empty() {
-                        // No transport identity: caller-supplied requester fields
-                        // are untrusted and must not survive into a public read.
-                        obj.remove("requesting_agent_id");
-                    } else {
-                        obj.insert("requesting_agent_id".to_string(), json!(*sid));
-                    }
+            // model can claim another agent's identity. Multi-session: the
+            // identity is the one captured for THIS session (effective_agent).
+            if let Some(obj) = tool_args.as_object_mut() {
+                if effective_agent.trim().is_empty() {
+                    // No transport identity: caller-supplied requester fields
+                    // are untrusted and must not survive into a public read.
+                    obj.remove("requesting_agent_id");
+                } else {
+                    obj.insert("requesting_agent_id".to_string(), json!(effective_agent));
                 }
             }
 
@@ -747,11 +848,7 @@ pub fn handle_request(
             let admission_write_call =
                 tool_name == "perseus_vault_remember" && tool_args.get("admission").is_some();
             if admission_source_call || admission_review_call || admission_write_call {
-                let captured_session = state
-                    .session_agent_id
-                    .read()
-                    .map(|sid| !sid.trim().is_empty())
-                    .unwrap_or(false);
+                let captured_session = !effective_agent.trim().is_empty();
                 if !captured_session {
                     return Some(JsonRpcResponse {
                         jsonrpc: "2.0".to_string(),
@@ -10228,6 +10325,123 @@ mod tests {
             state.session_agent_id.read().unwrap().as_str(),
             "first-client"
         );
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn http_sessions_coexist_with_distinct_captured_identities() {
+        // Multi-session (Streamable HTTP): two Hermes hosts initialize at once.
+        // Before the fix the second initialize hit the global single-session
+        // gate (#1114) and was rejected with -32002; now each Mcp-Session-Id is
+        // tracked independently and keeps the identity captured at its own
+        // handshake, so both agents keep working concurrently.
+        let db_path = std::env::temp_dir().join(format!(
+            "perseus-vault-multisession-coexist-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::open(db_path.to_str().expect("temp db path")).expect("open temp db");
+        let state = MCPState::new();
+
+        let init_52 = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(1)),
+            method: "initialize".to_string(),
+            params: Some(json!({"clientInfo": {"name": "hermes-perseus-vault-52"}})),
+        };
+        let resp_52 = handle_request_http(&init_52, &state, &db, "sess-52").expect("initialize A");
+        assert!(resp_52.error.is_none(), "{resp_52:?}");
+
+        let init_53 = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "initialize".to_string(),
+            params: Some(json!({"clientInfo": {"name": "hermes-perseus-vault-53"}})),
+        };
+        let resp_53 = handle_request_http(&init_53, &state, &db, "sess-53").expect("initialize B");
+        assert!(resp_53.error.is_none(), "{resp_53:?}");
+
+        // Both sessions coexist, each holding its own captured identity.
+        let sessions = state.sessions.lock().unwrap();
+        assert_eq!(
+            sessions.get("sess-52").map(|e| e.agent_id.as_str()),
+            Some("hermes-perseus-vault-52")
+        );
+        assert_eq!(
+            sessions.get("sess-53").map(|e| e.agent_id.as_str()),
+            Some("hermes-perseus-vault-53")
+        );
+        assert_eq!(sessions.len(), 2);
+        drop(sessions);
+
+        // The HTTP multi-session path must not trip the global stdio gate:
+        // `initialized` stays false so a stdio caller is still gated.
+        assert!(!state.initialized.load(std::sync::atomic::Ordering::Relaxed));
+        let _ = fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn http_effective_identity_resolves_per_session() {
+        // The identity stamped as requesting_agent_id is the one captured for
+        // THIS session — never another session's — and an unknown session is a
+        // hard reject, so no call can ride an existing session's identity.
+        let state = MCPState::new();
+        {
+            let mut sessions = state.sessions.lock().unwrap();
+            sessions.insert(
+                "sess-52".to_string(),
+                SessionEntry { agent_id: "agent-52".to_string() },
+            );
+            sessions.insert(
+                "sess-53".to_string(),
+                SessionEntry { agent_id: "agent-53".to_string() },
+            );
+        }
+
+        let id = Some(json!(1));
+        assert_eq!(
+            effective_identity(&state, Some("sess-52"), &id).expect("session 52"),
+            "agent-52"
+        );
+        assert_eq!(
+            effective_identity(&state, Some("sess-53"), &id).expect("session 53"),
+            "agent-53"
+        );
+
+        let unknown = effective_identity(&state, Some("sess-unknown"), &id)
+            .expect_err("unknown session must be rejected");
+        let err = unknown.error.expect("error response");
+        assert_eq!(err.code, -32001);
+        assert!(err.message.contains("re-initialize"), "{err:?}");
+    }
+
+    #[test]
+    fn http_unknown_session_tools_call_is_rejected_before_dispatch() {
+        // A tools/call carrying an Mcp-Session-Id the server does not know
+        // (fresh restart, evicted, or forged) is rejected at the session gate
+        // with a re-initialize hint — before any tool dispatch — so the client
+        // can re-negotiate after a server restart.
+        let db_path = std::env::temp_dir().join(format!(
+            "perseus-vault-multisession-unknown-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::open(db_path.to_str().expect("temp db path")).expect("open temp db");
+        let state = MCPState::new();
+
+        let call = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(7)),
+            method: "tools/call".to_string(),
+            params: Some(json!({
+                "name": "perseus_vault_recall",
+                "arguments": {"query": "anything"}
+            })),
+        };
+        let resp =
+            handle_request_http(&call, &state, &db, "sess-does-not-exist").expect("response");
+        let err = resp.error.expect("unknown session must be rejected");
+        assert_eq!(err.code, -32001);
+        assert!(err.message.contains("re-initialize"), "{err:?}");
+        assert!(resp.result.is_none());
         let _ = fs::remove_file(db_path);
     }
 

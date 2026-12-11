@@ -29,7 +29,7 @@ import json
 import logging
 import sys
 
-import test_contract_i1 as c  # harness: loaders, StubMCP, make_ready, base
+import _harness as c  # shared harness (extraído de i1): loaders, StubMCP, make_ready, base
 
 results = []
 

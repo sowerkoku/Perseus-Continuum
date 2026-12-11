@@ -24,26 +24,16 @@ INSTALLER = HERE.parent / "install-perseus-vault.py"
 
 
 def load_provider_module():
-    src = INSTALLER.read_text()
-    for node in ast.walk(ast.parse(src)):
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "PROVIDER_PY":
-                    code = ast.literal_eval(node.value)
-    mod = types.ModuleType("perseus_provider_under_test")
-    stub = types.ModuleType("agent.memory_provider")
+    """Load the greenfield plugin.provider (real modules under plugin/).
 
-    class MemoryProvider:  # minimal host stub
-        pass
-
-    stub.MemoryProvider = MemoryProvider
-    stub.spawn_context_thread = lambda fn, name=None: None
-    agent_pkg = types.ModuleType("agent")
-    agent_pkg.memory_provider = stub
-    sys.modules.setdefault("agent", agent_pkg)
-    sys.modules["agent.memory_provider"] = stub
-    exec(compile(code, str(INSTALLER) + ":PROVIDER_PY", "exec"), mod.__dict__)
-    return mod
+    The thin installer no longer embeds a PROVIDER_PY string, so the provider
+    is imported from the actual plugin modules via _plugin_loader (fresh host
+    stub + purged plugin.* cache, mirroring the old exec-into-new-module
+    isolation).  faithful=False: these checkpoint tests do not exercise the
+    background prefetch worker.
+    """
+    from _plugin_loader import load_plugin_provider
+    return load_plugin_provider(faithful=False)
 
 
 class FakeClient:
@@ -435,7 +425,7 @@ def main():
         p = make_provider(mod, session_id="20261107abcdef1234")
         p._client = FakeClient()
         p.on_pre_compress([{"role": "user",
-                           "content": "configurar token =hunter2 y clave sk-abcdefghijklm en 192.168.1.54, diseño"}])
+                           "content": "configurar token =hunter2 y clave sk-abcdefghijklm en 192.168.1.1, diseño"}])
         ev = json.loads(p._client.args_for("perseus_vault_remember")["body_json"])["evidence"]
         assert "hunter2" not in ev and "[REDACTED]" in ev, "redaction must still apply"
         assert "[redacted-ip]" in ev, "LAN redaction must still apply"
@@ -539,7 +529,8 @@ def main():
     # ---- F (audit C): full post-restart recovery, 8 steps, real initialize() ----
     def f():
         class StubMCP:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                self._client_name = (k.get("client_name") or "").strip() or "stub-client"
             def initialize(self): return {}
             def list_tools(self): return []
         orig_mcp = mod.MCPClient

@@ -1,15 +1,11 @@
 # Perseus Vault Integrations
 
 Perseus Vault is MCP-native: any MCP-compatible client can connect directly.
-This directory holds the first-class integration maintained for this project
-and the shared client it builds on.
+This directory holds the first-class integration maintained for this project.
 
 | Integration | Type | Directory |
 |---|---|---|
 | **Hermes** (primary target) | MemoryProvider plugin + lifecycle hooks | [`hermes/`](hermes/) |
-| **Python Client** | Shared stdio transport client (`VaultClient`, `EphemeralAdmissionFixture`) | [`client/`](client/) |
-| **Chancery** | Configuration notes | [`chancery/`](chancery/) |
-| **Noisegate** | `prepare` golden fixtures + regeneration | [`noisegate/`](noisegate/) |
 
 Configuration guides for other MCP hosts live under
 [`../docs/integration/`](../docs/integration/) (general MCP, Claude Code,

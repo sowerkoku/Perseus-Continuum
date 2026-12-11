@@ -2,7 +2,7 @@
 
 This page holds the one number that answers "are we better than Zep?" — and the
 exact conditions it was produced under. **No number goes in this table without
-its conditions.** The deprecated [`benchmarks/LONG_MEM_EVAL.md`](../../benchmarks/LONG_MEM_EVAL.md)
+its conditions.** The deprecated `benchmarks/LONG_MEM_EVAL.md`
 is the precedent: the old end-to-end claims were retracted because they cited an
 unnamed/nonexistent model and mixed splits and judges. We do not do that again.
 

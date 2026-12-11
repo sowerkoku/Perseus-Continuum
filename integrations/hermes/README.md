@@ -4,23 +4,53 @@
 > It implements the `MemoryProvider` ABC from Hermes core, so the agent calls it
 > automatically via lifecycle hooks — no manual tool invocation required.
 >
-> **Origin:** The native Hermes MemoryProvider integration was originally
-> contributed by [sowerkoku](https://github.com/sowerkoku) in
-> #908;
->
-> **Integration / plugin version:** `0.4.2` — single source of truth: the
-> installer's `PLUGIN_VERSION` constant, the embedded `plugin.yaml`, and the
-> git tag `perseus-vault-hermes-vX.Y.Z`. The installer banner prints the
-> integration version and the SHA-256 of every embedded asset, and logs the
-> checksums of the files actually written after the write.
-> **Hermes support for the 0.4.x line (current):** Hermes **v0.23.1
-> exclusively**. The installer gates the host version and the critical APIs
-> (host-contract check G1-G5) *before* any prompt or file write, and aborts
-> fail-closed with zero filesystem changes on mismatch. Widening support
-> requires an explicit contract review against the newer host's exact code.
-> **The 0.3.x line (plugin 0.3.0) is the previous, separate line:**
-> documented floor ≥ 0.20.0, empirically verified on v0.21.5+14471 and
-> v0.23.1; it is not retro-compatible with 0.4.x. See "Changes by version".
+> **Origin:** the native Hermes MemoryProvider integration was originally
+> contributed by [sowerkoku](https://github.com/sowerkoku) in #908.
+
+## Current line: 0.5.x — greenfield modular layout
+
+**Everything current lives in [`plugin/README.md`](plugin/README.md)** — that
+file is the single source of truth for the 0.5.x line (installation,
+configuration, lifecycle hooks, tool allowlist, CLI, module layout,
+troubleshooting). This document is retained as **historical documentation** for
+the 0.4.x / 0.3.x lines (see the marker below).
+
+### 0.5.0 — greenfield modular layout
+
+- **Modular `plugin/` tree** (11 files: `__init__.py`, `plugin.yaml`,
+  `config_schema.py`, `provider.py`, `mcp_client.py`, `recall.py`,
+  `checkpoints.py`, `distill.py`, `config.py`, `cli.py`, `README.md`). The
+  installer only **copies** this tree into `$HERMES_HOME/plugins/perseus-vault/`;
+  there are **no embedded `PROVIDER_PY`/`CLI_PY` assets** anymore.
+- **Thin installer** — runs the G1–G5 host-contract gates first (fail-closed),
+  writes the token to `.env` (native secret store, additive), writes
+  `url`/`workspace_hash` to the core-managed panel config, enables the plugin,
+  sets `memory.provider`, and **reports** the built-in memory state read-only
+  (it never mutates `config.yaml`). **Zero-backup policy:** no `.bak` files.
+- **Hermes support: 0.20.0+ (verified ceiling 0.23.4)**; the gate requires
+  0.23.1 / 0.23.4. (The 0.4.x line below targeted v0.23.1 exclusively.)
+- **Native contract:** scoped secrets (`agent.secret_scope`), core-managed
+  flat-JSON panel config (`STORAGE_FLAT_JSON`), explicit write-outcome
+  validation (a write that is not `save` is never a silent success; compatible
+  with server-side autoauth admission), per-profile/per-agent identity,
+  `agent_context`-gated writes, and `AgentNotice` degradation reporting.
+- **Pre-compress checkpoint API v2** (content-addressed, idempotent,
+  fail-closed) + session-end distillation as the only distill path.
+- The legacy `perseus-vault.json` sidecar and the `MCP_PERSEUS_VAULT_API_KEY`
+  / `MCP_HOST_PORT` / `PERSEUS_MCP_URL` env bridges are **gone**; `--migrate`
+  copies non-secret legacy values forward.
+
+**→ Full 0.5.x documentation: [`plugin/README.md`](plugin/README.md)**
+
+---
+
+> **⚠ HISTORICAL DOCUMENTATION — 0.4.x / 0.3.x lines (pre-greenfield stage).**
+> Everything below this marker describes the 0.4.x / 0.3.x lines and is kept
+> for reference/history only — it is **not current**. In 0.5.x the installer is
+> thin (no embedded assets), `save_config` moved to the Hermes core, the legacy
+> sidecar/env bridges are gone, and the verified Hermes range is 0.20.0–0.23.4
+> (not "v0.23.1 exclusively"). The "Changes by version", "Requirements" and
+> "Plugin Files" sections further down document those historical lines.
 
 ## Repository Structure
 

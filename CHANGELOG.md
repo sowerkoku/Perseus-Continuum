@@ -8,7 +8,7 @@ All notable changes to Perseus Vault are documented here. This project adheres t
 ### Fixed
 - **Release/public-contract reconciliation.** Corrective release `2.23.1`
   aligns the Cargo package, lockfile, MCP manifest, OCI identifier, and
-  source-derived 170-tool registry. The release workflow now checks
+  source-derived tool registry. The release workflow now checks
   `server.json` and the registry metadata before any tag publication, and
   current documentation uses canonical `perseus_vault_*` tool names.
 - **Governed rejection propagation through maintenance.** Consolidation,
@@ -18,7 +18,7 @@ All notable changes to Perseus Vault are documented here. This project adheres t
   served after its source is rejected. Added an end-to-end rejection canary.
 - **Federation and release metadata drift.** The disabled peer-federation
   handler is no longer advertised as a local transfer feature; public registry
-  counts now reflect 170 canonical tools, and `server.json` pins the OCI
+  counts now reflect the source-derived canonical registry, and `server.json` pins the OCI
   identifier to the declared `2.23.0` version with CI validation.
 - **Concurrent audited link writes on Windows/macOS.** `BEGIN IMMEDIATE`
   now retries transient SQLite busy/locked contention with bounded backoff,
@@ -259,6 +259,52 @@ All notable changes to Perseus Vault are documented here. This project adheres t
   refuses to overwrite. End-to-end upgrade regression test drives the real
   binary: v2.21-era fixture (legacy canary AAD + legacy key path) →
   serve startup and recall succeed.
+
+### Added
+- **Hermes greenfield modular plugin 0.5.0.** Eleven real modules replace the
+  ~177KB embedded-strings installer: native scoped-secret config
+  (`agent.secret_scope`), agent-context-gated writes, per-profile/per-agent
+  identity, and explicit write-outcome validation (save / pending_approval /
+  drop / block, never a silent success). The legacy sidecar/env bridges are
+  removed; the installer is thin and copies the plugin tree.
+- **Server-side autoauth for MCP sessions (opt-in).** `src/autoauth.rs` mints
+  the authoritative admission source event for authenticated MCP sessions,
+  normalizes the actor identity for binding consistency, and emits stable
+  denial codes.
+- **True multi-session MCP support via `Mcp-Session-Id`.** The HTTP transport
+  keeps a per-session map (session_id to agent_id) instead of a single global
+  slot, so two agents hold concurrent sessions with independent auditable
+  identities; the Hermes client captures/replays the session header and
+  re-negotiates once on `-32001`.
+- **Global-scope admission governance (D3).** An explicit scope discriminator
+  lets global (empty-workspace) memories be admitted and reviewed: a
+  global-admin authority manifest plus `admission_decide` honoring
+  `scope=global`, gated on the global enforce manifest.
+- **Hermes 0.23.4 admitted as a verified host** (previously 0.23.1 only),
+  verified by contract diff against the public plugin contract.
+- **Pre-compress checkpoint contract (API v2).** `on_pre_compress` becomes a
+  durable, content-addressed evidence checkpoint; `on_session_end` is the sole
+  distillation path and replays unconsumed checkpoints receipt-keyed for
+  idempotent recovery.
+
+### Fixed
+- **Capture-driven write-quarantine flood and secret leak (security).**
+  Stops the flood and the leak of secrets in captures.
+- **Yanked `chacha20`/`der` dependencies and the Oct/Nov-2026 RustSec advisory
+  wave** cleared from the dependency tree.
+- **Accent-fold the write path** to avoid `preview_cap` byte panics, and floor
+  `preview_cap` to a UTF-8 character boundary.
+- **Bounded transient `no_match` read band** (max 2 scoped re-reads, 1s apart,
+  only on empty + no_match + zero-receipts + COMPLETE); root cause: the recall
+  hit mapper must read the server items key.
+- **Numeric tool-argument coercion** plus a default bounded limit on read tools,
+  and server error text is logged when a read tool call fails.
+
+### Removed
+- **Unsupported integrations retired:** chancery, client, and noisegate (plus
+  the orphaned integration-conformance cluster); the integrations surface is
+  now Hermes plus config-only integrations.
+- **`examples/` and the ClawHub skill publication** removed.
 
 ## [2.23.0] - 2026-08-10
 

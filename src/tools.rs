@@ -4000,6 +4000,244 @@ pub fn handle_get_entity(db: &Database, args: Value) -> Result<String, String> {
     Ok(result.to_string())
 }
 
+// ─── perseus_vault_reflect handler (spec #741, Phase 1: deterministic lenses) ───
+//
+// Read-time reflection over the bitemporal store. Phase 1 ships the two
+// deterministic lenses (bitemporal_diff, efficacy_record); the LLM `synthesis`
+// lens is Phase 2 and is intentionally absent — routing here NEVER calls an
+// LLM. Reflective answers are working memory: `persisted` is always false and
+// nothing is written (#741 §4 — knowledge only via the validation lifecycle).
+
+/// Deterministic reflective lens chosen from question shape (#741 §3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReflectLens {
+    BitemporalDiff,
+    EfficacyRecord,
+}
+
+impl ReflectLens {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReflectLens::BitemporalDiff => "bitemporal_diff",
+            ReflectLens::EfficacyRecord => "efficacy_record",
+        }
+    }
+}
+
+/// Deterministic lens routing from question shape (#741 §3): validation /
+/// survival phrasing selects `efficacy_record`; everything else (change,
+/// understanding, corrections) falls to `bitemporal_diff`. Never an LLM.
+fn route_reflect_lens(question: &str) -> ReflectLens {
+    const EFFICACY_MARKERS: [&str; 7] = [
+        "surviv",
+        "validat",
+        "efficacy",
+        "confirmed",
+        "replic",
+        "held up",
+        "stood up",
+    ];
+    let q = question.to_lowercase();
+    if EFFICACY_MARKERS.iter().any(|m| q.contains(m)) {
+        ReflectLens::EfficacyRecord
+    } else {
+        ReflectLens::BitemporalDiff
+    }
+}
+
+pub fn handle_reflect(db: &Database, args: Value) -> Result<String, String> {
+    let question = args
+        .get("question")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing 'question' parameter".to_string())?;
+    let workspace_hash = args
+        .get("workspace_hash")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let scope = args.get("scope");
+    let from_ms = scope.and_then(|s| s.get("from_ms")).and_then(|v| v.as_i64());
+    let to_ms = scope.and_then(|s| s.get("to_ms")).and_then(|v| v.as_i64());
+    let category = scope
+        .and_then(|s| s.get("category"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let topic_path = scope
+        .and_then(|s| s.get("topic_path"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let lens = route_reflect_lens(question);
+
+    // Scope discovery: fts5 recall over the question as a PURE read (no side
+    // effects), narrowed by category / topic_path / workspace when supplied.
+    let params = RecallParams {
+        query: question.to_string(),
+        category,
+        topic_path,
+        workspace_hash,
+        limit: 50,
+        skip_side_effects: true,
+        mode: SearchMode::Fts5,
+        ..Default::default()
+    };
+    let mut entities = db
+        .recall(&params)
+        .map_err(|e| format!("reflect discovery failed: {}", e))?;
+
+    // #996 visibility gate: over-hide as absent; never confirm a row the
+    // requester may not read.
+    let requester = stamped_requester(&args);
+    entities.retain(|e| requester_can_read(db, requester, e));
+
+    // Transaction-time window filter over entity creation (from_ms / to_ms).
+    if let Some(f) = from_ms {
+        entities.retain(|e| e.created_at_unix_ms >= f);
+    }
+    if let Some(t) = to_ms {
+        entities.retain(|e| e.created_at_unix_ms <= t);
+    }
+
+    let (answer, citations) = match lens {
+        ReflectLens::BitemporalDiff => bitemporal_diff_lens(db, &entities)?,
+        ReflectLens::EfficacyRecord => efficacy_record_lens(&entities)?,
+    };
+
+    // Invariant (#741 §3): a finding must carry citations. The no-evidence
+    // case returns a well-formed, citation-empty answer rather than pretending
+    // to know. `persisted` is always false — reflection writes nothing.
+    let result = json!({
+        "question": question,
+        "lens": lens.as_str(),
+        "answer": answer,
+        "citations": citations,
+        "persisted": false,
+    });
+    Ok(result.to_string())
+}
+
+/// bitemporal_diff (#741 §3): for each scoped entity, report whether it carries
+/// a superseded-version trail (i.e. its understanding changed) and how many
+/// historical versions exist. Mechanical — no LLM. Every changed entity is an
+/// evidence citation.
+fn bitemporal_diff_lens(
+    db: &Database,
+    entities: &[Entity],
+) -> Result<(String, Vec<Value>), String> {
+    let mut citations = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
+    for e in entities {
+        let versions = db
+            .history_versions(&e.category, &e.key)
+            .map_err(|err| format!("history_versions failed: {}", err))?;
+        // history_versions returns SUPERSEDED versions only; the current live
+        // version lives in `entities`. Non-empty => the fact was corrected.
+        if !versions.is_empty() {
+            citations.push(json!({ "entity_id": e.id, "role": "evidence" }));
+            changed.push(format!("{} ({} superseded version(s))", e.key, versions.len()));
+        }
+    }
+    let answer = if changed.is_empty() {
+        "No superseded or corrected versions found among the scoped memories — understanding on this topic appears stable within the requested scope/window.".to_string()
+    } else {
+        format!(
+            "{} scoped memor{} changed (superseded versions found):\n- {}",
+            changed.len(),
+            if changed.len() == 1 { "y" } else { "ies" },
+            changed.join("\n- ")
+        )
+    };
+    Ok((answer, citations))
+}
+
+/// efficacy_record (#741 §3): read the persisted validation posture of the
+/// scoped entities (verified flag + efficacy_status + follow_count). This is a
+/// PURE READ of stored fields — it never calls the writing follow() path.
+/// Mechanical — no LLM. Every scoped entity is an evidence citation.
+fn efficacy_record_lens(entities: &[Entity]) -> Result<(String, Vec<Value>), String> {
+    let mut citations = Vec::new();
+    let mut survived: Vec<String> = Vec::new();
+    let mut unverified: Vec<String> = Vec::new();
+    for e in entities {
+        citations.push(json!({ "entity_id": e.id, "role": "evidence" }));
+        let detail = format!(
+            "{} [efficacy_status={}, follow_count={}]",
+            e.key, e.efficacy_status, e.follow_count
+        );
+        if e.verified {
+            survived.push(detail);
+        } else {
+            unverified.push(detail);
+        }
+    }
+    let answer = if entities.is_empty() {
+        "No scoped memories matched — nothing to assess for validation survival.".to_string()
+    } else {
+        format!(
+            "{} of {} scoped memor{} are verified (survived validation); {} are not.\nVerified: {}\nNot verified: {}",
+            survived.len(),
+            entities.len(),
+            if entities.len() == 1 { "y" } else { "ies" },
+            unverified.len(),
+            if survived.is_empty() { "(none)".to_string() } else { survived.join(", ") },
+            if unverified.is_empty() { "(none)".to_string() } else { unverified.join(", ") }
+        )
+    };
+    Ok((answer, citations))
+}
+
+#[cfg(test)]
+mod reflect_lens_tests {
+    use super::*;
+
+    #[test]
+    fn route_reflect_lens_selects_efficacy_for_validation_phrings() {
+        assert_eq!(
+            route_reflect_lens("which explanation survived validation?"),
+            ReflectLens::EfficacyRecord
+        );
+        assert_eq!(
+            route_reflect_lens("was the hypothesis confirmed?"),
+            ReflectLens::EfficacyRecord
+        );
+        assert_eq!(
+            route_reflect_lens("which claims held up over time?"),
+            ReflectLens::EfficacyRecord
+        );
+        assert_eq!(
+            route_reflect_lens("is the result replicable?"),
+            ReflectLens::EfficacyRecord
+        );
+    }
+
+    #[test]
+    fn route_reflect_lens_defaults_to_bitemporal_diff() {
+        assert_eq!(
+            route_reflect_lens("how has my understanding of X changed?"),
+            ReflectLens::BitemporalDiff
+        );
+        assert_eq!(
+            route_reflect_lens("what did we learn about the outage?"),
+            ReflectLens::BitemporalDiff
+        );
+        assert_eq!(
+            route_reflect_lens("which assumptions turned out wrong?"),
+            ReflectLens::BitemporalDiff
+        );
+        assert_eq!(
+            route_reflect_lens("what is true now about the database?"),
+            ReflectLens::BitemporalDiff
+        );
+    }
+
+    #[test]
+    fn reflect_lens_names_match_spec() {
+        assert_eq!(ReflectLens::BitemporalDiff.as_str(), "bitemporal_diff");
+        assert_eq!(ReflectLens::EfficacyRecord.as_str(), "efficacy_record");
+    }
+}
+
 pub fn handle_as_of(db: &Database, args: Value) -> Result<String, String> {
     let category = args
         .get("category")

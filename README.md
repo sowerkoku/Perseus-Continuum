@@ -135,7 +135,9 @@ Perseus Vault keeps three planes distinct:
 `perseus-vault prepare` and `perseus_vault_context` read durable records to produce a
 bounded, task-relevant **active working context** — a rolling snapshot, not a background
 write. Recall-first output is budgeted per host model. See
-[retention and context semantics](docs/retention.md) and the
+[retention and context semantics](docs/retention.md), the
+[memory operations taxonomy](docs/specs/memory-operations-taxonomy.md) (four
+questions, four contracts), and the
 [upgrade and migration playbook](docs/migration/upgrade-playbook.md).
 
 ## Works With Every MCP Client

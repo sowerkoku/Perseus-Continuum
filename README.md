@@ -12,7 +12,7 @@ Based on **Perseus Vault** by Perseus-Computing-LLC (a discontinued project, rem
 
 Give your agents memory that survives the session, so they stop re-deriving what they
 already learned and stop repeating past mistakes. Hybrid recall (BM25 + dense + RRF),
-bi-temporal history, and **AES-256-GCM** at rest, exposed as **173 canonical MCP tools**
+bi-temporal history, and **AES-256-GCM** at rest, exposed as **174 canonical MCP tools**
 that work with any host.
 
 **One binary. One file. No Docker. No Postgres. No cloud.** Local-first, air-gap ready, MIT.
@@ -211,7 +211,7 @@ Any MCP-compatible framework works with Perseus Vault directly. See
 
 ## MCP Tools
 
-**173 canonical MCP tools** (`perseus_vault_*`) are exposed over `tools/list` and
+**174 canonical MCP tools** (`perseus_vault_*`) are exposed over `tools/list` and
 grouped by job — entity CRUD, search & RAG, graph, journal, state, lifecycle,
 quality, keystones (policy rules), vault transfer, and metrics/ops. The full
 per-tool reference, advertisement scopes, and the complete "tools by job" cheat

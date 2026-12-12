@@ -152,4 +152,4 @@ number; read the startup line.
 - Live-load harness: [`benchmark/contention/live_bench.py`](../benchmark/contention/live_bench.py)
 - In-repo (upstreaming via #530): [`benchmark/contention/`](../benchmark/contention/) —
   GPU-contention + agent-economics runs; companion to [`benchmark/scale/`](../benchmark/scale/)
-  and [`PERF.md`](../PERF.md)
+  and [`PERF.md`](PERF.md)

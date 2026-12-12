@@ -6,7 +6,7 @@ no inference cycles from a co-located model** — and, because every byte of
 HBM stays available for KV cache, one accelerator serves more concurrent
 agents per dollar. Upstreamed from the AMD ACT II hackathon harness where
 these numbers were first measured on rented hardware (#530); the measured
-rows live in [PERF.md](../../PERF.md).
+rows live in [PERF.md](../../docs/PERF.md).
 
 Both harnesses drive the **real shipped binary over MCP stdio** (one
 persistent process, same shape as [`../scale/`](../scale/)), seeded with a
@@ -67,7 +67,7 @@ python benchmark/contention/live_bench.py \
 - Dry-run the harness on a laptop first against llama.cpp
   (`llama-server -m model.gguf --port 8081`) with `--store-size 1000`.
 
-## Measured results (2026-07-09, full tables in [PERF.md](../../PERF.md))
+## Measured results (2026-07-09, full tables in [PERF.md](../../docs/PERF.md))
 
 On a rented **MI300X** (RunPod, vLLM 0.19.1 + ROCm 7.13, AMD EPYC 9474F host)
 serving Qwen2.5-72B bf16 under sustained load, host-CPU recall p50 at a

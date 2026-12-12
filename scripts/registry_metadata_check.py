@@ -64,7 +64,7 @@ for _, tier in scope_entries:
 # evidence is intentionally excluded from this check.
 metadata = {
     "README.md": ROOT / "README.md",
-    "CLAIMS-AUDIT.md": ROOT / "CLAIMS-AUDIT.md",
+    "CLAIMS-AUDIT.md": ROOT / "docs" / "CLAIMS-AUDIT.md",
     "glama.json": ROOT / "glama.json",
     "manifest.json": ROOT / "manifest.json",
     "server.json": ROOT / "server.json",

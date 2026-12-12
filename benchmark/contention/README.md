@@ -46,7 +46,7 @@ python benchmark/contention/burn_bench.py --store-size 500 --iters 200 \
     --burners 4 --ramp 3
 ```
 
-Live serving load + economics (the flags shown reproduce the PERF.md MI300X
+Live serving load + economics (the flags shown reproduce the docs/PERF.md MI300X
 rows — any OpenAI-compatible endpoint and any GPU work the same way):
 
 ```bash

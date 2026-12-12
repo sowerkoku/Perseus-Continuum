@@ -118,7 +118,7 @@ Actions: `accept` (winner = recommendation), `override` (explicit winner),
    supersede; idempotent re-accept; override with explicit winner; reverse
    reopens; read-only audit mutates nothing).
 5. `mcp.rs`: registry + dispatch (122→124); registry sync
-   (README/CLAIMS-AUDIT/glama/manifest/server).
+   (README/docs/CLAIMS-AUDIT/glama/manifest/server).
 6. Docs: this spec + `docs/court-of-record.md` (ops) + CHANGELOG.
 7. Gates: full suite green; benchmark quality gate `release_ready` on the
    branch; registry metadata check + integration conformance green.

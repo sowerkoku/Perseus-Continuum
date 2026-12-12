@@ -32,13 +32,13 @@ Headlines:
 - **The write path is fixed.** The first baseline measured 141/s → 7/s from
   10K → 100K (a ~4h bulk load, O(N·body_size) dedup scan per write); after
   #476 it is ~480/s → ~40/s and a 100K load takes ~40 minutes. History and
-  methodology in PERF.md.
+  methodology in docs/PERF.md.
 - **Recall is flat-ish at scale in every mode.** Dense: 390 ms p50 @100K
   before #507's covering index, ~25 ms after. Hybrid (the default mode):
   263 ms p50 @100K before #511, 79.7 ms after — the "fusion-machinery
   overhead" was the sparse arm hydrating every FTS match; it now ranks
   inside the FTS index and the two arms run concurrently. Attribution
-  tables in PERF.md.
+  tables in docs/PERF.md.
 
 ## v2.21.0 Cloud Linux validation (non-canonical)
 

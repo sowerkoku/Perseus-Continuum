@@ -16,7 +16,7 @@ core per burner, clearly labelled) so the harness runs end-to-end anywhere.
 
 Measured on a rented AMD Instinct MI300X node (RunPod, ~192-core AMD EPYC
 host, 2026-07-09): recall p50 moved +0.6% between GPU idle and GPU 100%
-(97.4 TFLOPS FP16 sustained). See PERF.md (#530).
+(97.4 TFLOPS FP16 sustained). See docs/PERF.md (#530).
 
 Usage:
     cargo build --release

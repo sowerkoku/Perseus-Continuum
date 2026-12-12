@@ -124,7 +124,7 @@ Response: `{runs: [...], trend: {<metric>: {trailing_mean, min, max, latest, bre
 4. `main.rs`: `Commands::Eval` (record/history/alerts) + parse tests.
 5. `tools.rs`: `handle_eval_history`; extend `handle_operator_review` with the
    `eval_regressions` lane; `mcp.rs` registry entry + dispatch; registry sync
-   (README/CLAIMS-AUDIT/glama.json/manifest.json/server.json, 122→123).
+   (README/docs/CLAIMS-AUDIT/glama.json/manifest.json/server.json, 122→123).
 6. Docs: `docs/specs/scheduled-recall-eval.md` (this spec),
    `docs/scheduled-recall-eval.md` (ops: cron lines, thresholds),
    `docs/operator-review.md` lane note, CHANGELOG.

@@ -70,7 +70,7 @@ chain integrity don't change because the box got bigger.
 
 ## The loop, in evidence
 
-Continuous improvement is not aspirational here — `PERF.md` already shows the
+Continuous improvement is not aspirational here — `docs/PERF.md` already shows the
 chain, each entry ending in the *next* target:
 
 - **#476** write path — signature-driven dedup scan: **3.9–5.6×** (141→554/s @10k).
@@ -84,5 +84,5 @@ chain, each entry ending in the *next* target:
   Shrinking it is a recall trade (cap/pre-prune the match set), so it gets its own
   measured A/B, not a blind optimization.
 
-Each release: run the gauntlet, record deltas in `PERF.md`, let the residual
+Each release: run the gauntlet, record deltas in `docs/PERF.md`, let the residual
 "next target" set the next improvement.

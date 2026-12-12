@@ -110,7 +110,7 @@ snapshot refreshed by set/review):
 - `perseus_vault_recall` — new optional `tier_order` arg (default false).
 - `perseus_vault_operator_review` — new read-only `mental_models` section.
 
-Registry: 106 → 108 tools (README.md / CLAIMS-AUDIT.md / manifest.json /
+Registry: 106 → 108 tools (README.md / docs/CLAIMS-AUDIT.md / manifest.json /
 server.json / glama.json counts synced; `registry_and_advertised_manifest_are_unique_and_in_sync`
 passes).
 

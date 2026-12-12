@@ -130,7 +130,7 @@ verbatim.
 - `retain_transcript: false` restores the pre-#888 write shape exactly
   (no transcript entity, no refs).
 - Registry: +1 tool (`perseus_vault_expand_source`) → 109 canonical.
-  Metadata counts synced (README, CLAIMS-AUDIT, manifest.json, server.json,
+  Metadata counts synced (README, docs/CLAIMS-AUDIT, manifest.json, server.json,
   glama.json, mcp.rs test).
 
 ## Benchmark (measured, 2026-08-09)

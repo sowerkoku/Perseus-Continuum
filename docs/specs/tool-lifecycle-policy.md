@@ -7,7 +7,7 @@
 ## Audit result (2026-08-14)
 
 Cross-referenced all **147 canonical MCP tools** (main `b85d118`) against
-`docs/`, `README.md`, `CLAIMS-AUDIT.md`, `integrations/`, benchmark harnesses,
+`docs/`, `README.md`, `docs/CLAIMS-AUDIT.md`, `integrations/`, benchmark harnesses,
 and test modules. **No dead tools found**: every tool retains a registry entry,
 a dispatch arm, a handler, and in-module tests. The 147-tool count is
 accumulated feature-milestone surface, not dead code.
@@ -40,7 +40,7 @@ refactor.
 ## Enforcement
 
 - `scripts/registry_metadata_check.py` keeps the registry literal, the
-  `TOOL_SCOPES` side table, and the metadata surfaces (README, CLAIMS-AUDIT,
+  `TOOL_SCOPES` side table, and the metadata surfaces (README, docs/CLAIMS-AUDIT,
   manifest, server, glama) in lockstep on every CI run — the count can only
   move by explicit, reviewed change.
 - Tool-scope advertisement tiers (#1051, `PERSEUS_VAULT_TOOL_SCOPE`) cut the

@@ -69,7 +69,7 @@ tokio-stream = { version = "0.1", optional = true }
 # with `--features multimodal`. All extraction is local (no cloud, no network).
 zip = { version = "9", optional = true, default-features = false, features = ["deflate"] }
 pdf-extract = { version = "0.12", optional = true }
-ed25519-dalek = { version = "2", features = ["std"] }
+ed25519-dalek = { version = "3" }
 
 # #918: read-only TUI inspector (perseus-vault inspect subcommand). Gated
 # behind the `tui` feature (default ON) so the lean no-default-features

@@ -115,8 +115,15 @@ impl Entity {
         if let Some(serde_json::Value::Object(map)) = body_val {
             if let Some(obj) = val.as_object_mut() {
                 for (k, v) in map {
-                    if k != "id" && k != "category" && k != "key" && k != "body_json" && k != "type"
-                    {
+                    // #12 (serveability contract): entity metadata keys are
+                    // authoritative and must never be shadowed by body_json
+                    // content — a body carrying its own "status"/"epistemic_state"
+                    // must not overwrite the entity's real lifecycle/trust state
+                    // on the served item (recall/context).
+                    if !matches!(
+                        k.as_str(),
+                        "id" | "category" | "key" | "body_json" | "type" | "status" | "epistemic_state" | "archived"
+                    ) {
                         obj.insert(k, v);
                     }
                 }

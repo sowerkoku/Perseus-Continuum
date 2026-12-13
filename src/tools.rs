@@ -2516,6 +2516,17 @@ pub fn handle_provider_source_event(db: &Database, args: Value) -> Result<String
         .map_err(|e| format!("provider source event serialization failed: {e}"))
 }
 
+/// #12: trust tier for the serveability tie-breaker (lower sorts first).
+/// verified/corroborated = 0, candidate = 1, everything else (rejected,
+/// defensively_recalled, or missing) = 2.
+fn serveability_trust_tier(item: &serde_json::Value) -> u8 {
+    match item.get("epistemic_state").and_then(|v| v.as_str()) {
+        Some("verified") | Some("corroborated") => 0,
+        Some("candidate") => 1,
+        _ => 2,
+    }
+}
+
 pub fn handle_recall(db: &Database, args: Value) -> Result<String, String> {
     let a: RecallArgs =
         serde_json::from_value(args).map_err(|e| format!("Invalid recall arguments: {}", e))?;
@@ -3016,6 +3027,14 @@ pub fn handle_recall(db: &Database, args: Value) -> Result<String, String> {
             }
         }
     }
+
+    // #12 (serveability contract): deterministic trust-tier tie-breaker. At
+    // equal relevance the recall orders verified/corroborated ahead of
+    // candidate, and candidate ahead of rejected/defensively_recalled. The
+    // sort is STABLE, so the relevance order is preserved within each tier.
+    // This is a ranking preference, not a filter: proposed/candidate entities
+    // remain served (admission review gates promotion, not visibility).
+    items_expanded.sort_by_key(serveability_trust_tier);
 
     // #864/#873/#887: attach the explicit outcome when it has something to
     // say (degraded/partial/timeout/unavailable/empty/stale) or the caller
@@ -14845,6 +14864,54 @@ pub fn handle_memories(db: &Database, args: Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #12: the serveability tie-breaker orders verified/corroborated ahead of
+    // candidate, candidate ahead of rejected, and is stable within a tier.
+    #[test]
+    fn serveability_tiebreaker_orders_verified_before_candidate() {
+        let verified = json!({"epistemic_state": "verified"});
+        let corroborated = json!({"epistemic_state": "corroborated"});
+        let candidate = json!({"epistemic_state": "candidate"});
+        let rejected = json!({"epistemic_state": "rejected"});
+        let missing = json!({});
+        assert!(serveability_trust_tier(&verified) < serveability_trust_tier(&candidate));
+        assert!(serveability_trust_tier(&corroborated) < serveability_trust_tier(&candidate));
+        assert!(serveability_trust_tier(&candidate) < serveability_trust_tier(&rejected));
+        assert_eq!(serveability_trust_tier(&missing), serveability_trust_tier(&rejected));
+
+        let mut items = vec![
+            json!({"id": "c1", "epistemic_state": "candidate"}),
+            json!({"id": "v1", "epistemic_state": "verified"}),
+            json!({"id": "c2", "epistemic_state": "candidate"}),
+            json!({"id": "r1", "epistemic_state": "rejected"}),
+            json!({"id": "v2", "epistemic_state": "corroborated"}),
+        ];
+        items.sort_by_key(serveability_trust_tier);
+        let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+        // tier 0 (verified/corroborated) stable: v1 then v2; then candidates c1, c2; then rejected r1
+        assert_eq!(ids, vec!["v1", "v2", "c1", "c2", "r1"]);
+    }
+
+    // #12: entity metadata (status/epistemic_state/archived) must not be
+    // shadowed by same-named keys in body_json on the served item.
+    #[test]
+    fn to_json_expanded_protects_metadata_from_body_shadowing() {
+        let mut ent = crate::db::tests::make_entity(
+            "mem-test-shadow",
+            "test",
+            "k",
+            r#"{"status":"active","epistemic_state":"verified","archived":false,"note":"legit body field"}"#,
+        );
+        ent.status = "proposed".to_string();
+        ent.epistemic_state = "candidate".to_string();
+        ent.archived = true;
+        let item = ent.to_json_expanded();
+        assert_eq!(item["status"], json!("proposed"));
+        assert_eq!(item["epistemic_state"], json!("candidate"));
+        assert_eq!(item["archived"], json!(true));
+        // non-metadata body fields still merge through
+        assert_eq!(item["note"], json!("legit body field"));
+    }
 
     fn temp_db() -> (crate::db::TestDatabase, String) {
         let db = crate::db::TestDatabase::new("perseus_vault-test-tools");

@@ -1027,7 +1027,7 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
           "type": "string",
           "enum": ["active", "draft", "deprecated", "expired", "proposed", "quarantined", "redacted"],
           "default": "active",
-          "description": "Closed lifecycle status vocabulary; proposed/quarantined are never publicly serveable"
+          "description": "Closed lifecycle status vocabulary. Serveability (status × surface): proposed/candidate entities are served by recall and context to their owning agent within its own session/workspace — admission review gates promotion to an authoritative status, not visibility — and are surfaced with epistemic_state plus an untrusted flag; quarantined/redacted are never served by any read surface; active/draft/deprecated/expired are served per their lifecycle state"
         },
         "type": {
           "type": "string",
@@ -1328,7 +1328,7 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
   },
   {
     "name": "perseus_vault_recall",
-    "description": "Search entities with FTS5 keyword search. Words are OR'd together. Returns entities sorted by relevance with expanded content/summary fields at top level. Use this to find previously stored facts, decisions, or architecture notes. When encryption is enabled, body_json is decrypted transparently.",
+    "description": "Search entities with FTS5 keyword search. Words are OR'd together. Returns entities sorted by relevance with expanded content/summary fields at top level. Use this to find previously stored facts, decisions, or architecture notes. When encryption is enabled, body_json is decrypted transparently. Each item carries its entity metadata (status, epistemic_state, archived); proposed/candidate hits are served to the owning agent within its own session/workspace but flagged untrusted — review gates promotion, not visibility.",
     "inputSchema": {
       "type": "object",
       "properties": {

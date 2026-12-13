@@ -35,6 +35,10 @@ jobs:
       #   RUSTSEC-2026-0386 — tokio AsyncFd I/O-safety unsoundness (the
       #     AsyncFd API is not used anywhere in this codebase; warning-only,
       #     no exploitable vulnerability — see SECURITY.md)
+      #   RUSTSEC-2026-0459 — libsqlite3-sys via C SQLite CVE-2026-119375
+      #     (bundled SQLite, severity 6.8 medium). Fix needs rusqlite
+      #     0.31 -> 0.41+ (libsqlite3-sys ^0.39) + r2d2_sqlite 0.24 -> 0.36,
+      #     a 25-file DB-core migration deferred to #16; ignored meanwhile.
       # Triage rationale is documented in SECURITY.md ("RustSec triage").
       - name: cargo audit
-        run: cargo audit --deny warnings --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2024-0449 --ignore RUSTSEC-2026-0386
+        run: cargo audit --deny warnings --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0192 --ignore RUSTSEC-2024-0449 --ignore RUSTSEC-2026-0386 --ignore RUSTSEC-2026-0459

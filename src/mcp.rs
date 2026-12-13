@@ -8236,6 +8236,82 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
     "outputSchema": {"type": "object", "properties": {"dry_run": {"type": "boolean"}, "scanned": {"type": "integer"}, "stale_count": {"type": "integer"}, "found_stale": {"type": "array", "items": {"type": "object"}}, "repaired": {"type": "array", "items": {"type": "object"}}}},
     "annotations": { "readOnlyHint": false },
     "title": "Audit State Staleness"
+  },
+  {
+    "name": "perseus_vault_reflect",
+    "description": "Read-time reflective operation over the bitemporal store (spec #741). Answers a structured reflective question with cited evidence and writes nothing. Two deterministic lenses, no LLM: 'bitemporal_diff' (how has my understanding of X changed? which assumptions turned out wrong?) diffs version history over the scope; 'efficacy_record' (which explanation survived validation?) reads persisted efficacy_status/verified/follow_count. Lens choice is deterministic from the question shape and never calls an LLM. Findings carry citations; an assertion without citations is a bug. persisted is always false: reflective answers are working memory and become knowledge only through the validation lifecycle (#741 section 4).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string",
+          "description": "The reflective question, e.g. 'what did we learn about X?' or 'how has my understanding of X changed?'"
+        },
+        "workspace_hash": {
+          "type": "string",
+          "description": "Optional workspace scope for the reflection"
+        },
+        "scope": {
+          "type": "object",
+          "description": "Optional filters for the entities the reflection considers",
+          "properties": {
+            "from_ms": {
+              "type": "integer",
+              "description": "Window start (unix ms, transaction time) over entity creation"
+            },
+            "to_ms": {
+              "type": "integer",
+              "description": "Window end (unix ms, transaction time) over entity creation"
+            },
+            "category": {
+              "type": "string",
+              "description": "Restrict to an entity category"
+            },
+            "topic_path": {
+              "type": "string",
+              "description": "Restrict to a topic path"
+            }
+          }
+        }
+      },
+      "required": ["question"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "lens": {
+          "type": "string",
+          "enum": ["bitemporal_diff", "efficacy_record"]
+        },
+        "answer": {
+          "type": "string"
+        },
+        "citations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "entity_id": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "persisted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "readOnlyHint": true
+    },
+    "title": "Reflective Read-Time Query"
   }
 
 ]"###,
@@ -8329,6 +8405,7 @@ const TOOL_SCOPES: &[(&str, ToolScope)] = &[
     ("perseus_vault_get_entity", ToolScope::Agent),
     ("perseus_vault_history", ToolScope::Agent),
     ("perseus_vault_as_of", ToolScope::Agent),
+    ("perseus_vault_reflect", ToolScope::Agent),
     ("perseus_vault_valid_at", ToolScope::Agent),
     ("perseus_vault_bitemporal", ToolScope::Ops),
     ("perseus_vault_forget", ToolScope::Agent),
@@ -8601,6 +8678,7 @@ fn call_tool(name: &str, db: &Database, args: Value, _id: Option<Value>) -> Stri
         "perseus_vault_get_entity" => tools::handle_get_entity(db, args).map_err(|e| e.to_string()),
         "perseus_vault_history" => tools::handle_history(db, args).map_err(|e| e.to_string()),
         "perseus_vault_as_of" => tools::handle_as_of(db, args).map_err(|e| e.to_string()),
+        "perseus_vault_reflect" => tools::handle_reflect(db, args),
         "perseus_vault_valid_at" => tools::handle_valid_at(db, args).map_err(|e| e.to_string()),
         "perseus_vault_bitemporal" => tools::handle_bitemporal(db, args).map_err(|e| e.to_string()),
         "perseus_vault_forget" => tools::handle_forget(db, args).map_err(|e| e.to_string()),
@@ -8969,7 +9047,7 @@ mod tests {
         );
         assert_eq!(
             registry_names.len(),
-            173,
+            174,
             "update public metadata when adding a tool"
         );
 
@@ -10652,15 +10730,15 @@ mod tests {
         let full = filter_registry_by_view(registry.clone(), ScopeView::Full);
         assert_eq!(
             agent.len(),
-            54,
+            55,
             "agent view count drifted — new tools must be classified"
         );
         assert_eq!(
             ops.len(),
-            166,
+            167,
             "ops view count drifted — new tools must be classified"
         );
-        assert_eq!(full.len(), 173, "full view must expose the whole registry");
+        assert_eq!(full.len(), 174, "full view must expose the whole registry");
         assert!(agent.len() < ops.len() && ops.len() < full.len());
     }
 

@@ -2629,6 +2629,13 @@ pub struct DreamParams {
     /// Optional topic_path prefix filter applied to the scan.
     #[serde(default)]
     pub topic_path: Option<String>,
+    /// #741 WP-1: optional steering question. When present, clusters are
+    /// ranked by relevance to it (deterministic trigram overlap) before the
+    /// LLM budget is spent, the question is injected into the consolidation
+    /// prompt, and it is recorded on each derived insight's metadata. Pure
+    /// steering — never an authorization, never an LLM router.
+    #[serde(default)]
+    pub question: Option<String>,
     /// Trigram similarity threshold for grouping RELATED (not duplicate)
     /// memories into one cluster. Deliberately lower than consolidate's 0.6:
     /// dreaming wants thematic neighborhoods, not near-copies.

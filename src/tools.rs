@@ -4032,6 +4032,7 @@ pub fn handle_get_entity(db: &Database, args: Value) -> Result<String, String> {
 enum ReflectLens {
     BitemporalDiff,
     EfficacyRecord,
+    Synthesis,
 }
 
 impl ReflectLens {
@@ -4039,6 +4040,7 @@ impl ReflectLens {
         match self {
             ReflectLens::BitemporalDiff => "bitemporal_diff",
             ReflectLens::EfficacyRecord => "efficacy_record",
+            ReflectLens::Synthesis => "synthesis",
         }
     }
 }
@@ -4087,7 +4089,24 @@ pub fn handle_reflect(db: &Database, args: Value) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let lens = route_reflect_lens(question);
+    // #741 WP-2: an explicit lens:"synthesis" selects the cross-memory
+    // synthesis lens (LLM read-only with deterministic fallback); omitting it
+    // keeps the deterministic question-shape routing untouched.
+    let explicit_lens = args
+        .get("lens")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let lens = match explicit_lens {
+        Some("synthesis") => ReflectLens::Synthesis,
+        Some(other) => {
+            return Err(format!(
+                "Unknown lens '{}'. Use 'synthesis' explicitly, or omit lens for deterministic routing.",
+                other
+            ));
+        }
+        None => route_reflect_lens(question),
+    };
 
     // Scope discovery: fts5 recall over the question as a PURE read (no side
     // effects), narrowed by category / topic_path / workspace when supplied.
@@ -4118,9 +4137,20 @@ pub fn handle_reflect(db: &Database, args: Value) -> Result<String, String> {
         entities.retain(|e| e.created_at_unix_ms <= t);
     }
 
-    let (answer, citations) = match lens {
-        ReflectLens::BitemporalDiff => bitemporal_diff_lens(db, &entities)?,
-        ReflectLens::EfficacyRecord => efficacy_record_lens(&entities)?,
+    let (answer, citations, mode) = match lens {
+        ReflectLens::Synthesis => {
+            // #741 WP-2: cross-memory synthesis, strictly read-only.
+            let (a, c, m) = db.reflect_synthesis(&entities, question)?;
+            (a, c, m)
+        }
+        ReflectLens::BitemporalDiff => {
+            let (a, c) = bitemporal_diff_lens(db, &entities)?;
+            (a, c, lens.as_str().to_string())
+        }
+        ReflectLens::EfficacyRecord => {
+            let (a, c) = efficacy_record_lens(&entities)?;
+            (a, c, lens.as_str().to_string())
+        }
     };
 
     // Invariant (#741 §3): a finding must carry citations. The no-evidence
@@ -4129,6 +4159,7 @@ pub fn handle_reflect(db: &Database, args: Value) -> Result<String, String> {
     let result = json!({
         "question": question,
         "lens": lens.as_str(),
+        "mode": mode,
         "answer": answer,
         "citations": citations,
         "persisted": false,

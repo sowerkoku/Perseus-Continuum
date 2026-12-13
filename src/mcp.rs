@@ -8239,7 +8239,7 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
   },
   {
     "name": "perseus_vault_reflect",
-    "description": "Read-time reflective operation over the bitemporal store (spec #741). Answers a structured reflective question with cited evidence and writes nothing. Two deterministic lenses, no LLM: 'bitemporal_diff' (how has my understanding of X changed? which assumptions turned out wrong?) diffs version history over the scope; 'efficacy_record' (which explanation survived validation?) reads persisted efficacy_status/verified/follow_count. Lens choice is deterministic from the question shape and never calls an LLM. Findings carry citations; an assertion without citations is a bug. persisted is always false: reflective answers are working memory and become knowledge only through the validation lifecycle (#741 section 4).",
+    "description": "Read-time reflective operation over the bitemporal store (spec #741). Answers a structured reflective question with cited evidence and writes nothing. Deterministic routing by default: 'bitemporal_diff' (how has my understanding of X changed? which assumptions turned out wrong?) diffs version history over the scope; 'efficacy_record' (which explanation survived validation?) reads persisted efficacy_status/verified/follow_count. An explicit lens:'synthesis' adds cross-memory synthesis: it clusters the scoped memories and draws conclusions that emerge from the cluster as a whole — via the configured LLM (read-only) when one is available, else a deterministic cluster summary marked as such. The synthesis lens never writes (persisted stays false). Findings carry citations; an assertion without citations is a bug. persisted is always false: reflective answers are working memory and become knowledge only through the validation lifecycle (#741 section 4).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -8250,6 +8250,11 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
         "workspace_hash": {
           "type": "string",
           "description": "Optional workspace scope for the reflection"
+        },
+        "lens": {
+          "type": "string",
+          "enum": ["synthesis"],
+          "description": "Optional explicit lens. 'synthesis' selects cross-memory synthesis (LLM read-only with deterministic fallback). Omit for deterministic question-shape routing."
         },
         "scope": {
           "type": "object",
@@ -8284,7 +8289,11 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
         },
         "lens": {
           "type": "string",
-          "enum": ["bitemporal_diff", "efficacy_record"]
+          "enum": ["bitemporal_diff", "efficacy_record", "synthesis"]
+        },
+        "mode": {
+          "type": "string",
+          "description": "Execution mode: for synthesis, 'llm_synthesis' or 'deterministic_cluster_fallback'; for the deterministic lenses, the lens name."
         },
         "answer": {
           "type": "string"

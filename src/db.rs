@@ -2745,6 +2745,7 @@ impl Database {
                             &embedding_config,
                             &llm_config,
                             &job.plaintext,
+                            "passage",
                         ) {
                             Ok(vec) => match pool.get() {
                                 Ok(conn) => {
@@ -3132,7 +3133,7 @@ impl Database {
                         }
                         let semantic_body = Self::semantic_body_text(&rows_ref[i].1);
                         let out =
-                            Self::generate_embedding_backend(&emb_cfg, &llm_cfg, &semantic_body)
+                            Self::generate_embedding_backend(&emb_cfg, &llm_cfg, &semantic_body, "passage")
                                 .map_err(|e| e.to_string());
                         match &out {
                             Ok(_) => {
@@ -3519,7 +3520,7 @@ impl Database {
             }
         }
 
-        let vec = Self::generate_embedding_backend(&self.embedding_config, &self.llm_config, text)?;
+        let vec = Self::generate_embedding_backend(&self.embedding_config, &self.llm_config, text, "query")?;
         // Cache successful embedding
         if let Ok(mut cache) = self.embedding_cache.lock() {
             cache.put(text.to_string(), vec.clone());
@@ -3534,6 +3535,7 @@ impl Database {
         embedding_config: &crate::embedding::EmbeddingConfig,
         llm_config: &LlmConfig,
         text: &str,
+        input_type: &str,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
         // 1. EXPLICIT remote embedding endpoint: the operator passed
         //    --embedding-endpoint, and explicit configuration outranks the
@@ -3546,7 +3548,7 @@ impl Database {
         //    An explicit LOCAL model still wins overall: set_embedding_model
         //    clears llm_config.embedding_endpoint ("prefer local ONNX").
         if llm_config.enabled && llm_config.embedding_endpoint.is_some() {
-            match Self::call_ollama_embed(llm_config, text) {
+            match Self::call_ollama_embed(llm_config, text, input_type) {
                 Ok(vec) => return Ok(vec),
                 Err(e) => rate_limited_log(
                     "remote-embed-fallback",
@@ -3580,7 +3582,7 @@ impl Database {
         // 3. Remote endpoint derived from the LLM endpoint (no explicit
         //    embedding endpoint — implicit remote stays BELOW the local model).
         if llm_config.enabled {
-            return Self::call_ollama_embed(llm_config, text);
+            return Self::call_ollama_embed(llm_config, text, input_type);
         }
 
         Err("No embedding backend available. Set --embedding-model to a local ONNX model, or --llm-endpoint for remote.".into())
@@ -3591,6 +3593,7 @@ impl Database {
     fn call_ollama_embed(
         llm_config: &LlmConfig,
         text: &str,
+        input_type: &str,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
         if !llm_config.enabled {
             return Err("LLM is not enabled. Set --llm-endpoint to use embedding.".into());
@@ -3620,10 +3623,19 @@ impl Database {
             .embedding_model_name
             .as_deref()
             .unwrap_or(&llm_config.model);
-        let body = serde_json::json!({
+        // #741 WP-0: input_type (query|passage) is sent ONLY to NVIDIA
+        // embedding endpoints/models, which are asymmetric and require it.
+        // Ollama /api/embed and other local/compatible backends omit the
+        // field to avoid strict-payload rejections.
+        let is_nvidia_embed =
+            effective_endpoint.contains("nvidia") || embed_model.starts_with("nvidia/");
+        let mut body = serde_json::json!({
             "model": embed_model,
             "input": text,
         });
+        if is_nvidia_embed {
+            body["input_type"] = serde_json::json!(input_type);
+        }
         let body_str = serde_json::to_string(&body)?;
 
         let mut request = ureq::post(&effective_endpoint)
@@ -3632,9 +3644,31 @@ impl Database {
         if let Some(ref key) = llm_config.api_key {
             request = request.set("Authorization", &format!("Bearer {}", key));
         }
-        let response = request
-            .send_string(&body_str)
-            .map_err(|e| format!("Embed API call failed at {}: {}", effective_endpoint, e))?;
+        let response = match request.send_string(&body_str) {
+            Ok(r) => r,
+            // Fallback: a provider that rejects the input_type field (400/422)
+            // is retried once without it, so a misdetected or strict backend
+            // still receives an embedding.
+            Err(ureq::Error::Status(code, _)) if is_nvidia_embed && (code == 400 || code == 422) => {
+                let plain = serde_json::json!({
+                    "model": embed_model,
+                    "input": text,
+                });
+                let plain_str = serde_json::to_string(&plain)?;
+                let mut retry = ureq::post(&effective_endpoint)
+                    .set("Content-Type", "application/json")
+                    .timeout(std::time::Duration::from_secs(llm_config.timeout_secs));
+                if let Some(ref key) = llm_config.api_key {
+                    retry = retry.set("Authorization", &format!("Bearer {}", key));
+                }
+                retry
+                    .send_string(&plain_str)
+                    .map_err(|e| format!("Embed API call failed at {}: {}", effective_endpoint, e))?
+            }
+            Err(e) => {
+                return Err(format!("Embed API call failed at {}: {}", effective_endpoint, e).into());
+            }
+        };
         let response_body = response
             .into_string()
             .map_err(|e| format!("Failed to read embed response: {}", e))?;
@@ -13450,6 +13484,7 @@ impl Database {
                 &self.embedding_config,
                 &self.llm_config,
                 &Self::semantic_body_text(&entity.body_json),
+                "passage",
             )
             .ok()
         } else {

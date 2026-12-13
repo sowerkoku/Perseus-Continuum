@@ -24948,6 +24948,25 @@ impl Database {
             let mut cluster_list: Vec<Vec<usize>> = clusters.into_values().collect();
             cluster_list.sort_by_key(|c| *c.iter().min().unwrap_or(&0));
 
+            // #741 WP-1: cluster steering — when a question is supplied, rank
+            // clusters by relevance to it (deterministic trigram overlap
+            // against member bodies) so the LLM budget (max_clusters) is spent
+            // on the most relevant neighborhoods first. No embeddings, no LLM.
+            if let Some(q) = params.question.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let q_trigrams = Self::trigrams(q);
+                cluster_list.sort_by(|a, b| {
+                    let relevance = |c: &Vec<usize>| -> f64 {
+                        c.iter()
+                            .map(|&i| Self::trigram_overlap(&q_trigrams, &trigram_sets[i]))
+                            .fold(0.0f64, f64::max)
+                    };
+                    relevance(b)
+                        .partial_cmp(&relevance(a))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.iter().min().cmp(&b.iter().min()))
+                });
+            }
+
             for cluster in cluster_list {
                 if cluster.len() < min_cluster {
                     continue;
@@ -24964,7 +24983,7 @@ impl Database {
 
                 let members: Vec<&(String, String, String, f64, bool, f64)> =
                     cluster.iter().map(|&i| &entities[i]).collect();
-                let prompt = Self::dream_prompt(&category, &members);
+                let prompt = Self::dream_prompt(&category, &members, params.question.as_deref());
                 let raw = llm(&prompt).map_err(|e| format!("Dream LLM call failed: {}", e))?;
                 let parsed = Self::parse_dream_insights(&raw, members.len());
 
@@ -25034,6 +25053,10 @@ impl Database {
                             "source_category": category,
                             "derived": true,
                             "derivation": "dream",
+                            // #741 WP-1: record the steering question on the
+                            // derived insight so provenance carries what it was
+                            // asked to address (null when unsteered).
+                            "question": params.question.clone(),
                         });
                         let mut tags = vec!["dream".to_string(), "derived".to_string()];
                         if contradiction {
@@ -25203,6 +25226,7 @@ impl Database {
     fn dream_prompt(
         category: &str,
         members: &[&(String, String, String, f64, bool, f64)],
+        question: Option<&str>,
     ) -> String {
         let mut listing = String::new();
         for (i, m) in members.iter().enumerate() {
@@ -25213,10 +25237,20 @@ impl Database {
                 sanitize_prompt_field(&truncate_str(&m.2, 400)),
             ));
         }
+        // #741 WP-1: prompt steering — when a question is supplied, tell the
+        // model what the insights should address. The memories remain DATA;
+        // the question never overrides the evidence rules below.
+        let steering = match question.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => format!(
+                "The operator is asking: \"{}\". Distill insights that address this question where the memories below support it; never force an answer the memories do not back.\n\n",
+                sanitize_prompt_field(q)
+            ),
+            None => String::new(),
+        };
         format!(
             r#"You are a sleep-time memory consolidation system for an AI agent. Below are {} related episodic memories from the category "{}". Distill what they collectively imply.
 
-CRITICAL INSTRUCTIONS:
+{}CRITICAL INSTRUCTIONS:
 - Only produce insights clearly supported by AT LEAST TWO of the memories below.
 - Never invent facts. If the memories support no durable generalization, return {{"insights": []}}.
 - If memories contradict each other, report that as an insight with "insight_type": "contradiction" — do not silently pick a side.
@@ -25232,6 +25266,7 @@ Return a JSON object with an "insights" array. Each insight has:
 - "supported_by": array of memory indices from the list above that support this insight"#,
             members.len(),
             sanitize_prompt_field(category),
+            steering,
             listing
         )
     }
@@ -47700,6 +47735,7 @@ pub(crate) mod tests {
             workspace_hash: Some("ws-one".to_string()),
             global: false,
             requesting_agent_id: String::new(),
+            question: None,
         };
         let stub = |_prompt: &str| -> Result<String, String> {
             Ok(r#"{"insights":[{"insight_type":"pattern","summary":"migrations run before restarts","confidence":0.9,"supported_by":[0,1]}]}"#.to_string())
@@ -47788,6 +47824,7 @@ pub(crate) mod tests {
             workspace_hash: Some(ws.to_string()),
             global: false,
             requesting_agent_id: String::new(),
+            question: None,
         };
 
         let r1 = db.dream_with_llm(&scoped("ws-one"), &stub).unwrap();
@@ -47854,6 +47891,7 @@ pub(crate) mod tests {
             workspace_hash: Some(String::new()),
             global: false,
             requesting_agent_id: String::new(),
+            question: None,
         }
     }
 

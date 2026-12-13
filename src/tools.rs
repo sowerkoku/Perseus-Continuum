@@ -4108,21 +4108,28 @@ pub fn handle_reflect(db: &Database, args: Value) -> Result<String, String> {
         None => route_reflect_lens(question),
     };
 
-    // Scope discovery: fts5 recall over the question as a PURE read (no side
-    // effects), narrowed by category / topic_path / workspace when supplied.
-    let params = RecallParams {
-        query: question.to_string(),
-        category,
-        topic_path,
-        workspace_hash,
-        limit: 50,
-        skip_side_effects: true,
-        mode: SearchMode::Fts5,
-        ..Default::default()
+    // Scope discovery — two PURE-read paths (#741 WP-3):
+    //  - a full temporal window (both from_ms and to_ms supplied): enumerate
+    //    the window directly, no FTS5 term required;
+    //  - otherwise: fts5 recall over the question, narrowed by category /
+    //    topic_path / workspace when supplied.
+    let mut entities = if let (Some(f), Some(t)) = (from_ms, to_ms) {
+        db.reflect_temporal_window(f, t, category.as_deref(), workspace_hash.as_deref(), 50)
+            .map_err(|e| format!("reflect temporal discovery failed: {}", e))?
+    } else {
+        let params = RecallParams {
+            query: question.to_string(),
+            category,
+            topic_path,
+            workspace_hash,
+            limit: 50,
+            skip_side_effects: true,
+            mode: SearchMode::Fts5,
+            ..Default::default()
+        };
+        db.recall(&params)
+            .map_err(|e| format!("reflect discovery failed: {}", e))?
     };
-    let mut entities = db
-        .recall(&params)
-        .map_err(|e| format!("reflect discovery failed: {}", e))?;
 
     // #996 visibility gate: over-hide as absent; never confirm a row the
     // requester may not read.

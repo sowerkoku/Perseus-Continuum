@@ -21750,6 +21750,63 @@ impl Database {
         })
     }
 
+    /// #741 WP-3: pure temporal discovery for the reflect lenses. Enumerates
+    /// non-archived entities whose creation falls inside [from_ms, to_ms],
+    /// bounded by `limit` and narrowed by category/workspace when supplied.
+    /// PURE read — no FTS5 term required; the temporal-window counterpart of
+    /// the question-driven recall. Ordered by creation time ascending.
+    pub fn reflect_temporal_window(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        category: Option<&str>,
+        workspace_hash: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<crate::models::Entity>, Box<dyn std::error::Error>> {
+        let conn = self.conn()?;
+        let mut sql = String::from(
+            "SELECT id, category, key, body_json, status, type, tags,
+                    decay_score, retrieval_count, layer, topic_path,
+                    archived, archive_reason, links, verified, source,
+                    created_at_unix_ms, last_accessed_unix_ms, NULL as embedding,
+                    always_on, certainty, workspace_hash, agent_id, visibility,
+                    follow_count, miss_count, follow_rate, efficacy_status,
+                    epistemic_state, hints, memory_type
+             FROM entities
+             WHERE archived = 0 AND created_at_unix_ms >= ?1 AND created_at_unix_ms <= ?2",
+        );
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+        params.push(Box::new(from_ms));
+        params.push(Box::new(to_ms));
+        if let Some(cat) = category {
+            if !cat.is_empty() {
+                sql.push_str(&format!(" AND category = ?{}", params.len() + 1));
+                params.push(Box::new(cat.to_string()));
+            }
+        }
+        // #408: strict equality for ANY Some workspace (including Some("")).
+        if let Some(ws) = workspace_hash {
+            sql.push_str(&format!(" AND workspace_hash = ?{}", params.len() + 1));
+            params.push(Box::new(ws.to_string()));
+        }
+        sql.push_str(" ORDER BY created_at_unix_ms ASC, id ASC");
+        sql.push_str(&format!(" LIMIT {}", limit.max(0)));
+        let items = {
+            let mut stmt = conn.prepare(&sql)?;
+            let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+                params.iter().map(|p| p.as_ref()).collect();
+            let enc = self.encryption.as_ref();
+            let rows = stmt.query_map(param_refs.as_slice(), |row| entity_from_row(row, enc))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            items
+        };
+        drop(conn);
+        self.filter_direct_readable(items)
+    }
+
     /// Count entities matching the same filters as `list_entities`, with no
     /// LIMIT/OFFSET — lets callers (the web dashboard) report a true total
     /// instead of "count of items in this page".

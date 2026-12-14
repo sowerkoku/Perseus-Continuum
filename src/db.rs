@@ -25563,14 +25563,41 @@ Return a JSON object with an "insights" array. Each insight has:
     /// use); reads Ollama's `response` field first, then falls back to the
     /// OpenAI-compatible `choices[0].message.content` / `choices[0].text`
     /// shapes so OpenAI-style gateways work with the same flag.
+    /// (#741 fix) Decide the LLM wire format + final POST URL from the configured
+    /// endpoint. Deterministic + unit-testable. Returns `(openai_chat_format, url)`:
+    /// - endpoint already contains `/chat/completions` -> OpenAI format, use as-is;
+    /// - native Ollama (`:11434` or an `/api/` path) -> Ollama `prompt` format, as-is;
+    /// - otherwise an OpenAI-compatible base (e.g. NVIDIA `.../v1`) -> OpenAI format
+    ///   at `<base>/chat/completions`.
+    fn classify_llm_endpoint(endpoint: &str) -> (bool, String) {
+        let e = endpoint.to_lowercase();
+        if e.contains("/chat/completions") {
+            return (true, endpoint.to_string());
+        }
+        if e.contains(":11434") || e.contains("/api/") {
+            return (false, endpoint.to_string());
+        }
+        let base = endpoint.trim_end_matches('/');
+        (true, format!("{}/chat/completions", base))
+    }
+
     fn dream_llm_generate(&self, prompt: &str) -> Result<String, String> {
-        let body = serde_json::json!({
-            "model": self.llm_config.model,
-            "prompt": prompt,
-            "stream": false,
-        });
+        let (openai_chat, url) = Self::classify_llm_endpoint(&self.llm_config.endpoint);
+        let body = if openai_chat {
+            serde_json::json!({
+                "model": self.llm_config.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": false,
+            })
+        } else {
+            serde_json::json!({
+                "model": self.llm_config.model,
+                "prompt": prompt,
+                "stream": false,
+            })
+        };
         let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-        let mut request = ureq::post(&self.llm_config.endpoint)
+        let mut request = ureq::post(&url)
             .set("Content-Type", "application/json")
             .timeout(std::time::Duration::from_secs(self.llm_config.timeout_secs));
         if let Some(ref key) = self.llm_config.api_key {
@@ -32847,6 +32874,31 @@ fn rejected_text(rejected: &[crate::models::RejectedDistractor]) -> String {
 pub(crate) mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn classify_llm_endpoint_selects_openai_vs_ollama_format() {
+        // #741 fix: an OpenAI-compatible base (NVIDIA /v1) routes to
+        // <base>/chat/completions with the chat (messages) format.
+        let (openai, url) = Database::classify_llm_endpoint("https://integrate.api.nvidia.com/v1");
+        assert!(openai);
+        assert_eq!(url, "https://integrate.api.nvidia.com/v1/chat/completions");
+        // A URL that already ends in /chat/completions is used as-is (OpenAI).
+        let (openai, url) = Database::classify_llm_endpoint("https://api.openai.com/v1/chat/completions");
+        assert!(openai);
+        assert_eq!(url, "https://api.openai.com/v1/chat/completions");
+        // Native Ollama (:11434) keeps the prompt format, endpoint as-is.
+        let (openai, url) = Database::classify_llm_endpoint("http://localhost:11434");
+        assert!(!openai);
+        assert_eq!(url, "http://localhost:11434");
+        // An Ollama /api/ path keeps the prompt format, endpoint as-is.
+        let (openai, url) = Database::classify_llm_endpoint("http://192.168.1.10:11434/api/generate");
+        assert!(!openai);
+        assert_eq!(url, "http://192.168.1.10:11434/api/generate");
+        // A trailing slash on an OpenAI-compatible base does not double up.
+        let (openai, url) = Database::classify_llm_endpoint("https://example.com/v1/");
+        assert!(openai);
+        assert_eq!(url, "https://example.com/v1/chat/completions");
+    }
 
     #[test]
     fn semantic_index_text_omits_admission_envelope() {

@@ -4033,6 +4033,10 @@ enum ReflectLens {
     BitemporalDiff,
     EfficacyRecord,
     Synthesis,
+    /// #741 WP-3: bounded temporal enumeration over a pure [from_ms, to_ms]
+    /// window (no topic_path). Lists the window's memories instead of running
+    /// the supersession analysis of bitemporal_diff.
+    TemporalWindow,
 }
 
 impl ReflectLens {
@@ -4041,6 +4045,7 @@ impl ReflectLens {
             ReflectLens::BitemporalDiff => "bitemporal_diff",
             ReflectLens::EfficacyRecord => "efficacy_record",
             ReflectLens::Synthesis => "synthesis",
+            ReflectLens::TemporalWindow => "temporal_window",
         }
     }
 }
@@ -4063,6 +4068,32 @@ fn route_reflect_lens(question: &str) -> ReflectLens {
         ReflectLens::EfficacyRecord
     } else {
         ReflectLens::BitemporalDiff
+    }
+}
+
+/// #741 WP-3: decide the reflective lens for a reflect call. A pure temporal
+/// window (from_ms + to_ms, no topic_path) with no explicit lens selects the
+/// bounded temporal enumeration — not the question-shape routing that would
+/// otherwise fall to bitemporal_diff. An explicit lens:"synthesis" is honored;
+/// otherwise the deterministic question-shape routing applies. Extracted as a
+/// pure function so the routing priority is unit-testable.
+fn select_reflect_lens(
+    explicit_lens: Option<&str>,
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    topic_path: Option<&str>,
+    question: &str,
+) -> Result<ReflectLens, String> {
+    match explicit_lens {
+        Some("synthesis") => Ok(ReflectLens::Synthesis),
+        Some(other) => Err(format!(
+            "Unknown lens '{}'. Use 'synthesis' explicitly, or omit lens for deterministic routing.",
+            other
+        )),
+        None if from_ms.is_some() && to_ms.is_some() && topic_path.is_none() => {
+            Ok(ReflectLens::TemporalWindow)
+        }
+        None => Ok(route_reflect_lens(question)),
     }
 }
 
@@ -4097,16 +4128,8 @@ pub fn handle_reflect(db: &Database, args: Value) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let lens = match explicit_lens {
-        Some("synthesis") => ReflectLens::Synthesis,
-        Some(other) => {
-            return Err(format!(
-                "Unknown lens '{}'. Use 'synthesis' explicitly, or omit lens for deterministic routing.",
-                other
-            ));
-        }
-        None => route_reflect_lens(question),
-    };
+    let lens =
+        select_reflect_lens(explicit_lens, from_ms, to_ms, topic_path.as_deref(), question)?;
 
     // Scope discovery — two PURE-read paths (#741 WP-3):
     //  - a full temporal window (both from_ms and to_ms supplied): enumerate
@@ -4156,6 +4179,10 @@ pub fn handle_reflect(db: &Database, args: Value) -> Result<String, String> {
         }
         ReflectLens::EfficacyRecord => {
             let (a, c) = efficacy_record_lens(&entities)?;
+            (a, c, lens.as_str().to_string())
+        }
+        ReflectLens::TemporalWindow => {
+            let (a, c) = temporal_window_lens(&entities);
             (a, c, lens.as_str().to_string())
         }
     };
@@ -4244,6 +4271,32 @@ fn efficacy_record_lens(entities: &[Entity]) -> Result<(String, Vec<Value>), Str
     Ok((answer, citations))
 }
 
+/// temporal_window (#741 WP-3): bounded temporal enumeration. Lists the
+/// memories discovered inside the [from_ms, to_ms] window — pure discovery,
+/// no supersession analysis, no LLM. Every listed entity is an evidence
+/// citation, mirroring the other lenses' citation invariant.
+fn temporal_window_lens(entities: &[Entity]) -> (String, Vec<Value>) {
+    if entities.is_empty() {
+        return (
+            "No memories fall within the requested temporal window.".to_string(),
+            Vec::new(),
+        );
+    }
+    let mut citations = Vec::new();
+    let mut lines = Vec::new();
+    for e in entities {
+        citations.push(json!({ "entity_id": e.id, "role": "evidence" }));
+        lines.push(format!("- [{}] {} (created {})", e.id, e.key, e.created_at_unix_ms));
+    }
+    let answer = format!(
+        "Temporal enumeration: {} memor{} in window.\n{}",
+        entities.len(),
+        if entities.len() == 1 { "y" } else { "ies" },
+        lines.join("\n")
+    );
+    (answer, citations)
+}
+
 #[cfg(test)]
 mod reflect_lens_tests {
     use super::*;
@@ -4292,6 +4345,43 @@ mod reflect_lens_tests {
     fn reflect_lens_names_match_spec() {
         assert_eq!(ReflectLens::BitemporalDiff.as_str(), "bitemporal_diff");
         assert_eq!(ReflectLens::EfficacyRecord.as_str(), "efficacy_record");
+        assert_eq!(ReflectLens::Synthesis.as_str(), "synthesis");
+        assert_eq!(ReflectLens::TemporalWindow.as_str(), "temporal_window");
+    }
+
+    #[test]
+    fn select_reflect_lens_pure_temporal_window_beats_bitemporal_diff() {
+        // #741 WP-3: a pure temporal window (from_ms + to_ms, no topic_path)
+        // with no explicit lens selects the bounded temporal enumeration,
+        // NOT bitemporal_diff — even when the question carries no efficacy markers.
+        assert_eq!(
+            select_reflect_lens(None, Some(1_000), Some(2_000), None, "what memories fall in this window?")
+                .unwrap(),
+            ReflectLens::TemporalWindow
+        );
+        // With topic_path supplied the window is not pure -> question-shape routing.
+        assert_eq!(
+            select_reflect_lens(None, Some(1_000), Some(2_000), Some("architecture/db"), "what changed?")
+                .unwrap(),
+            ReflectLens::BitemporalDiff
+        );
+        // An explicit lens:"synthesis" is honored over the temporal window.
+        assert_eq!(
+            select_reflect_lens(Some("synthesis"), Some(1_000), Some(2_000), None, "synthesize the window")
+                .unwrap(),
+            ReflectLens::Synthesis
+        );
+        // No temporal window -> deterministic question-shape routing.
+        assert_eq!(
+            select_reflect_lens(None, None, None, None, "which claims held up over time?").unwrap(),
+            ReflectLens::EfficacyRecord
+        );
+        assert_eq!(
+            select_reflect_lens(None, None, None, None, "how has my understanding changed?").unwrap(),
+            ReflectLens::BitemporalDiff
+        );
+        // An unknown lens is an error.
+        assert!(select_reflect_lens(Some("bogus"), None, None, None, "q").is_err());
     }
 }
 

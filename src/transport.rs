@@ -525,7 +525,16 @@ mod tests {
                 })
                 .to_string(),
             );
-        assert!(init.is_ok(), "initialize failed: {:?}", init.err());
+        let init_resp = init.expect("initialize failed");
+        // #19: d38c907 made Mcp-Session-Id mandatory for every non-initialize
+        // method. Capture the session this handshake mints and attach it to the
+        // flood below, or every tools/call is rejected with "Missing
+        // Mcp-Session-Id" (tool_errors = all requests) instead of exercising
+        // the DB pool.
+        let session_id = init_resp
+            .header("mcp-session-id")
+            .expect("initialize response must carry Mcp-Session-Id")
+            .to_string();
 
         // Run one full load pass and return its statistics. Parameterized by
         // category so a retry writes into its own partition and the per-attempt
@@ -539,6 +548,7 @@ mod tests {
             let mut handles = Vec::new();
             for c in 0..clients {
                 let base = base.clone();
+                let session_id = session_id.clone();
                 let lock_errors = Arc::clone(&lock_errors);
                 let other_errors = Arc::clone(&other_errors);
                 let writes_ok = Arc::clone(&writes_ok);
@@ -552,6 +562,7 @@ mod tests {
                         });
                         let text = match ureq::post(&base)
                             .set("Content-Type", "application/json")
+                            .set("Mcp-Session-Id", &session_id)
                             .send_string(&body.to_string())
                         {
                             Ok(resp) => resp.into_string().unwrap_or_default(),

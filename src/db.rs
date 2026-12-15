@@ -11955,6 +11955,26 @@ impl Database {
                 .collect();
 
             if !words.is_empty() {
+                // #11: relevance floor -- drop function-word terms (ES + EN
+                // stopwords). Content-bearing terms are NEVER pruned by document
+                // frequency: a legitimate domain term can be ubiquitous without
+                // being a function word (e.g. #401's "equivterm"). If no content
+                // term remains, abstain: Ok(None) flows to recall_outcome as
+                // no_match. The ranking (retrieval_count DESC, id ASC) is intact.
+                let kept_words: Vec<&str> = words
+                    .iter()
+                    .copied()
+                    .filter(|w| {
+                        // Match on the alphanumeric core so "que," / "del."
+                        // drop while punctuated content terms pass through.
+                        let core: String =
+                            w.chars().filter(|c| c.is_alphanumeric()).collect();
+                        !is_stopword(&core)
+                    })
+                    .collect();
+                if kept_words.is_empty() {
+                    return Ok(None);
+                }
                 // FTS5 escaping: double any double-quotes within the term.
                 let escape_fts = |s: &str| -> String { s.replace('"', "\"\"") };
 
@@ -11963,7 +11983,7 @@ impl Database {
                     // opt-in path still scans body_json with a LIKE substring
                     // match. It is the only path that can reach archived rows.
                     let mut like_clauses = Vec::new();
-                    for word in &words {
+                    for word in &kept_words {
                         let idx = param_values.len() + 1;
                         like_clauses.push(format!("body_json LIKE ?{}", idx));
                         param_values.push(Box::new(format!("%{}%", word.replace('\'', "''"))));
@@ -11977,7 +11997,7 @@ impl Database {
                     // defeating FTS5. (Pure-infix matches like "oauth" for the
                     // query "auth" are no longer returned; prefix matching covers
                     // the common case without scanning the table.)
-                    let fts_query = words
+                    let fts_query = kept_words
                         .iter()
                         .map(|w| {
                             let escaped = escape_fts(w);
@@ -32283,9 +32303,10 @@ impl Database {
 /// These appear in nearly every memory, so matching on them makes the keyword
 /// arm return the whole corpus as low-relevance noise. Removing them lets the
 /// sparse arm match on meaning-bearing terms (or match nothing, in which case it
-/// is dropped). This list intentionally covers only high-frequency English
-/// stopwords and interrogatives; it is used solely for the hybrid sparse arm and
-/// never alters what the `fts5` keyword mode matches.
+/// is dropped). This list covers high-frequency English AND Spanish stopwords
+/// and interrogatives. It is used by the hybrid sparse arm and, since #11, by
+/// the `fts5` keyword recall arm to drop function words; content-bearing terms
+/// never appear in the list, so matching on real terms is unaffected.
 pub(crate) fn is_stopword(word: &str) -> bool {
     const STOPWORDS: &[&str] = &[
         "a", "an", "and", "any", "are", "as", "at", "be", "been", "by", "can", "could", "did",
@@ -32294,6 +32315,17 @@ pub(crate) fn is_stopword(word: &str) -> bool {
         "some", "that", "the", "their", "them", "they", "this", "to", "user", "users", "was", "we",
         "were", "what", "when", "where", "which", "who", "whom", "whose", "why", "will", "with",
         "would", "you", "your",
+        // #11: Spanish function words (articles, prepositions, conjunctions,
+        // pronouns, copula, interrogatives) so the keyword recall arm drops real
+        // function words in ES as well as EN. Accented forms are listed explicitly
+        // (to_ascii_lowercase leaves non-ASCII untouched). Content terms never
+        // appear here, so a ubiquitous domain term is never dropped.
+        "que", "qué", "de", "del", "la", "las", "el", "los", "en", "un", "una",
+        "unos", "unas", "por", "para", "con", "sin", "sobre", "entre", "como",
+        "cómo", "cuando", "cuándo", "donde", "dónde", "quien", "quién", "cual",
+        "cuál", "te", "se", "nos", "le", "les", "lo", "al", "es", "son", "fue",
+        "ser", "esta", "está", "este", "esto", "eso", "ya", "si", "sí", "no",
+        "o", "u", "y", "e", "mi", "tu", "su", "sus", "mis", "tus",
     ];
     let lower = word.to_ascii_lowercase();
     STOPWORDS.contains(&lower.as_str())
@@ -32898,6 +32930,77 @@ pub(crate) mod tests {
         let (openai, url) = Database::classify_llm_endpoint("https://example.com/v1/");
         assert!(openai);
         assert_eq!(url, "https://example.com/v1/chat/completions");
+    }
+
+    // #11: the keyword recall arm drops function-word terms (ES + EN stopwords)
+    // and abstains (Ok(None) -> no_match) when no content term remains. Content
+    // terms are NEVER pruned by document frequency, so a ubiquitous domain term
+    // (e.g. #401's "equivterm") still builds a search.
+
+    #[test]
+    fn keyword_arm_abstains_on_spanish_function_words_only() {
+        let (db, path) = temp_db();
+        let conn = db.conn().unwrap();
+        let params = crate::models::RecallParams {
+            query: "que del la los".to_string(),
+            ..Default::default()
+        };
+        let result = Database::build_fts5_search_sql(&conn, &params, 0).unwrap();
+        assert!(result.is_none(), "ES function-word-only query must abstain");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keyword_arm_abstains_on_english_function_words_only() {
+        let (db, path) = temp_db();
+        let conn = db.conn().unwrap();
+        let params = crate::models::RecallParams {
+            query: "the and of".to_string(),
+            ..Default::default()
+        };
+        let result = Database::build_fts5_search_sql(&conn, &params, 0).unwrap();
+        assert!(result.is_none(), "EN function-word-only query must abstain");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keyword_arm_keeps_content_term_not_dropped_by_frequency() {
+        let (db, path) = temp_db();
+        let conn = db.conn().unwrap();
+        // "equivterm" is a content term (not a stopword). Even if ubiquitous in
+        // a corpus the floor must NOT prune it -- the #401 equivalence case.
+        let params = crate::models::RecallParams {
+            query: "equivterm".to_string(),
+            ..Default::default()
+        };
+        let result = Database::build_fts5_search_sql(&conn, &params, 0).unwrap();
+        assert!(
+            result.is_some(),
+            "content term must build a search, not abstain"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keyword_arm_mixed_query_keeps_content_drops_function_words() {
+        let (db, path) = temp_db();
+        let conn = db.conn().unwrap();
+        // "que"/"del" are ES function words; "zafiro" is content. The search
+        // must be built (content kept), not abstain.
+        let params = crate::models::RecallParams {
+            query: "que del zafiro".to_string(),
+            ..Default::default()
+        };
+        let result = Database::build_fts5_search_sql(&conn, &params, 0).unwrap();
+        assert!(
+            result.is_some(),
+            "mixed query keeps the content term (no abstain)"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

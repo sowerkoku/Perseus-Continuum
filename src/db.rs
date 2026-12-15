@@ -118,6 +118,29 @@ pub fn entity_expiry_ms(body_json: &str) -> Option<i64> {
     }
 }
 
+/// #25 (spec #739 S1/S7.1): lifecycle state of a synthesized (dream) insight.
+///
+/// New synthesized insights enter the hypothesis lifecycle at `hypothesis`
+/// (set in the dream body). Dream insights written *before* the lifecycle
+/// feature carry no `lifecycle` field; they are grandfathered to `durable`
+/// (no validation event history), so this defaults to `durable` when the
+/// field is absent. Fase 2 (`perseus_vault_validate`) drives the
+/// hypothesis -> validating -> durable transitions (+ contradicted/split).
+// Consumed by perseus_vault_validate (Fase 2) and recall/serving
+// surfacing (Fase 3); allow(dead_code) keeps the Fase 1 build
+// warning-free until those land.
+#[allow(dead_code)]
+pub fn insight_lifecycle(body_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body_json)
+        .ok()
+        .and_then(|v| {
+            v.get("lifecycle")
+                .and_then(|l| l.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "durable".to_string())
+}
+
 /// #868: evidence relationships marking a link as "derived content cites its
 /// source" (mirrors claim_card.rs EVIDENCE_RELS and beliefs.rs).
 const ERASE_EVIDENCE_RELS: [&str; 3] = ["evidence_for", "derived_from", "promoted_to"];
@@ -25130,6 +25153,13 @@ impl Database {
                             "source_category": category,
                             "derived": true,
                             "derivation": "dream",
+                            // #25 (spec #739 S1): synthesized insights enter the
+                            // hypothesis lifecycle as `hypothesis` (initial state);
+                            // perseus_vault_validate (Fase 2) moves them toward `durable`.
+                            "lifecycle": "hypothesis",
+                            // #25 (spec #739 S2): validation tally, kept separate from the
+                            // follow-based usefulness efficacy (which lives on the row).
+                            "validation": {"confirmed": 0, "contradicted": 0},
                             // #741 WP-1: record the steering question on the
                             // derived insight so provenance carries what it was
                             // asked to address (null when unsteered).
@@ -48440,6 +48470,72 @@ pub(crate) mod tests {
         assert_eq!(journaled, 1);
 
         let _ = fs::remove_file(&path);
+    }
+
+    /// #25 (spec #739 Q4a): grandfather — un dream insight previo al feature
+    /// de lifecycle no trae el campo `lifecycle`; debe resolverse como `durable`
+    /// (sin degradar conocimiento asentado). Cuerpo malformed/empty => `durable`
+    /// (fail-safe, nunca paniquea).
+    #[test]
+    fn insight_lifecycle_grandfathers_legacy_dream_to_durable() {
+        assert_eq!(
+            insight_lifecycle(r#"{"derivation":"dream","summary":"legacy"}"#),
+            "durable"
+        );
+        assert_eq!(insight_lifecycle("not json"), "durable");
+        assert_eq!(insight_lifecycle(""), "durable");
+    }
+
+    /// #25: los estados de lifecycle explicitos se leen verbatim (hypothesis /
+    /// validating / durable / contradicted / split).
+    #[test]
+    fn insight_lifecycle_reads_explicit_states() {
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"hypothesis"}"#),
+            "hypothesis"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"validating"}"#),
+            "validating"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"durable"}"#),
+            "durable"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"contradicted"}"#),
+            "contradicted"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"split"}"#),
+            "split"
+        );
+    }
+
+    /// #25 (spec #739 S1): un dream insight recién sintetizado entra al lifecycle
+    /// como `hypothesis` con tally de validación en cero (separado de la eficacia
+    /// seguidora). Round-trip del body_json: persiste + se deserializa con los
+    /// campos de lifecycle intactos.
+    #[test]
+    fn dream_insight_starts_as_hypothesis_with_zero_validation_tally() {
+        let (db, _path) = temp_db();
+        seed_deploy_cluster(&db);
+        let stub = |_prompt: &str| -> Result<String, String> {
+            Ok(r#"{"insights":[{"insight_type":"pattern","summary":"user runs migrations before restarts","confidence":0.9,"supported_by":[0,1,2]}]}"#.to_string())
+        };
+        let report = db.dream_with_llm(&dream_params("episodes"), &stub).unwrap();
+        assert_eq!(report.insights_written, 1);
+        let ins = &report.insights[0];
+        let stored = db
+            .get_entity("insight", &ins.key)
+            .unwrap()
+            .expect("insight entity must be persisted");
+        let body: serde_json::Value = serde_json::from_str(&stored.body_json).unwrap();
+        assert_eq!(body["lifecycle"], serde_json::json!("hypothesis"));
+        assert_eq!(body["validation"]["confirmed"], serde_json::json!(0));
+        assert_eq!(body["validation"]["contradicted"], serde_json::json!(0));
+        // El helper de grandfather concuerda sobre un body hypothesis recién creado.
+        assert_eq!(insight_lifecycle(&stored.body_json), "hypothesis");
     }
 
     #[test]

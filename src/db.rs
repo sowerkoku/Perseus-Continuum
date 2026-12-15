@@ -37582,7 +37582,7 @@ pub(crate) mod tests {
             // — below the pre-fix whole-pass lock window at this scale,
             // several times above any post-fix bounded hold (see the test
             // doc comment for the measured basis).
-            let conn = rusqlite::Connection::open(&writer_path).unwrap();
+            let mut conn = rusqlite::Connection::open(&writer_path).unwrap();
             conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
             conn.busy_handler(Some(fine_grained_budget)).unwrap();
             let mut i = 0u64;

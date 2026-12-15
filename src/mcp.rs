@@ -8321,7 +8321,100 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
       "readOnlyHint": true
     },
     "title": "Reflective Read-Time Query"
-  }
+  },
+{
+  "name": "perseus_vault_validate",
+  "description": "#25 (spec #739 S5): record a predictive validation event against a synthesized (dream) insight. outcome='confirmed' raises certainty (+dv) and the confirmation tally; outcome='contradicted' lowers certainty (-3dv) and is terminal (the insight is excluded from serving). Idempotent by (insight_id, session_id, outcome): session_id is REQUIRED. Drives the hypothesis lifecycle (hypothesis -> validating -> durable, or -> contradicted).",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "insight_id": {
+        "type": "string",
+        "description": "The dream insight entity id to validate"
+      },
+      "outcome": {
+        "type": "string",
+        "enum": [
+          "confirmed",
+          "contradicted"
+        ],
+        "description": "The predictive validation outcome"
+      },
+      "context": {
+        "type": "string",
+        "description": "Free-text outcome description (audit trail only; recall/why_served surface just the lifecycle enum + numeric counts)"
+      },
+      "session_id": {
+        "type": "string",
+        "description": "REQUIRED: stable discriminator for idempotency by (insight_id, session_id, outcome)"
+      },
+      "source": {
+        "type": "string",
+        "enum": [
+          "perseus",
+          "operator"
+        ],
+        "default": "perseus",
+        "description": "Who asserted the validation"
+      }
+    },
+    "required": [
+      "insight_id",
+      "outcome",
+      "session_id"
+    ]
+  },
+  "title": "Validate Insight"
+},
+{
+  "name": "perseus_vault_revise",
+  "description": "#25 (spec #739 S4): branch a dream insight by revising it. The parent is superseded (never deleted): its valid-time is bounded, status flips to 'superseded', lifecycle -> 'split'. Each child is a fresh hypothesis-stage dream insight with derived_from = [parent + evidence_ids] and certainty re-primed from its own evidence.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "insight_id": {
+        "type": "string",
+        "description": "The dream insight entity id to revise"
+      },
+      "children": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "claim": {
+              "type": "string",
+              "description": "The child's claim"
+            },
+            "evidence_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Entity ids of supporting evidence"
+            },
+            "certainty_hint": {
+              "type": "number",
+              "description": "Optional certainty for the child (else mean of evidence certainties, else 0.5)"
+            }
+          },
+          "required": [
+            "claim"
+          ]
+        },
+        "description": "The child insights to create"
+      },
+      "reason": {
+        "type": "string",
+        "description": "Why the insight is being revised (audit trail)"
+      }
+    },
+    "required": [
+      "insight_id",
+      "children"
+    ]
+  },
+  "title": "Revise Insight"
+}
 
 ]"###,
         )
@@ -8564,6 +8657,8 @@ const TOOL_SCOPES: &[(&str, ToolScope)] = &[
     ("perseus_vault_span_audit", ToolScope::Agent),
     ("perseus_vault_report_refusal", ToolScope::Agent),
     ("perseus_vault_report_success", ToolScope::Agent),
+    ("perseus_vault_validate", ToolScope::Agent),
+    ("perseus_vault_revise", ToolScope::Agent),
 ];
 
 fn tool_scope_rank(name: &str) -> u8 {
@@ -8974,6 +9069,8 @@ fn call_tool(name: &str, db: &Database, args: Value, _id: Option<Value>) -> Stri
         }
         "perseus_vault_cohere" => tools::handle_cohere(db, args).map_err(|e| e.to_string()),
         "perseus_vault_correct" => tools::handle_correct(db, args).map_err(|e| e.to_string()),
+        "perseus_vault_validate" => tools::handle_validate(db, args).map_err(|e| e.to_string()),
+        "perseus_vault_revise" => tools::handle_revise(db, args).map_err(|e| e.to_string()),
         "perseus_vault_synthesize" => tools::handle_synthesize(db, args).map_err(|e| e.to_string()),
         "perseus_vault_bench" => tools::handle_bench(db, args).map_err(|e| e.to_string()),
 
@@ -9056,7 +9153,7 @@ mod tests {
         );
         assert_eq!(
             registry_names.len(),
-            174,
+            176,
             "update public metadata when adding a tool"
         );
 
@@ -10739,15 +10836,15 @@ mod tests {
         let full = filter_registry_by_view(registry.clone(), ScopeView::Full);
         assert_eq!(
             agent.len(),
-            55,
+            57,
             "agent view count drifted — new tools must be classified"
         );
         assert_eq!(
             ops.len(),
-            167,
+            169,
             "ops view count drifted — new tools must be classified"
         );
-        assert_eq!(full.len(), 174, "full view must expose the whole registry");
+        assert_eq!(full.len(), 176, "full view must expose the whole registry");
         assert!(agent.len() < ops.len() && ops.len() < full.len());
     }
 

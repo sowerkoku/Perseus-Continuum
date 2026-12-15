@@ -3,7 +3,7 @@
   "maintainers": [
     "tcconnally"
   ],
-  "tools": 174,
+  "tools": 176,
   "transport": {
     "stdio": true,
     "sse": true,

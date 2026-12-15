@@ -14400,6 +14400,68 @@ pub fn handle_reject_value(db: &Database, args: Value) -> Result<String, String>
         .map_err(|e| format!("Serialization failed: {e}"))
 }
 
+/// #25 (spec #739 §5): arguments for perseus_vault_validate.
+#[derive(Debug, Deserialize)]
+pub struct ValidateArgs {
+    /// The dream insight to validate (entity id).
+    pub insight_id: String,
+    /// "confirmed" or "contradicted".
+    pub outcome: String,
+    /// Free-text outcome description (audit trail only; recall/why_served
+    /// surface just the lifecycle enum + numeric counts — R3).
+    #[serde(default)]
+    pub context: String,
+    /// REQUIRED (O1): stable discriminator for idempotency by
+    /// (insight_id, session_id, outcome). A retry with the same triple is a
+    /// no-op; without it a retry cannot be told from a genuinely new event.
+    pub session_id: String,
+    /// "perseus" (agent-observed) or "operator" (human-asserted).
+    #[serde(default = "default_validate_source")]
+    pub source: String,
+}
+
+fn default_validate_source() -> String {
+    "perseus".to_string()
+}
+
+/// #25 (spec #739 §5): perseus_vault_validate — record a predictive validation
+/// event against a dream insight, updating its tally, certainty and lifecycle.
+pub fn handle_validate(db: &Database, args: Value) -> Result<String, String> {
+    let a: ValidateArgs =
+        serde_json::from_value(args).map_err(|e| format!("Invalid validate arguments: {}", e))?;
+    // O1: session_id required — the idempotency key needs a stable discriminator.
+    if a.session_id.trim().is_empty() {
+        return Err("validate: session_id is required (idempotency key)".to_string());
+    }
+    let result = db
+        .validate_insight(&a.insight_id, &a.outcome, &a.context, &a.session_id, &a.source)
+        .map_err(|e| format!("Validate failed: {e}"))?;
+    serde_json::to_string(&result).map_err(|e| format!("Serialization failed: {e}"))
+}
+
+/// #25 (spec #739 §4): arguments for perseus_vault_revise.
+#[derive(Debug, Deserialize)]
+pub struct ReviseArgs {
+    /// The dream insight to revise (entity id).
+    pub insight_id: String,
+    /// Array of `{claim, evidence_ids?, certainty_hint?}` children.
+    pub children: serde_json::Value,
+    /// Why the insight is being revised (audit trail).
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// #25 (spec #739 §4): perseus_vault_revise — branch a dream insight: supersede
+/// the parent (never delete) and create hypothesis-stage children.
+pub fn handle_revise(db: &Database, args: Value) -> Result<String, String> {
+    let a: ReviseArgs =
+        serde_json::from_value(args).map_err(|e| format!("Invalid revise arguments: {}", e))?;
+    let result = db
+        .revise_insight(&a.insight_id, &a.children, &a.reason)
+        .map_err(|e| format!("Revise failed: {e}"))?;
+    serde_json::to_string(&result).map_err(|e| format!("Serialization failed: {e}"))
+}
+
 pub fn handle_correct(db: &Database, args: Value) -> Result<String, String> {
     let a: CorrectArgs =
         serde_json::from_value(args).map_err(|e| format!("Invalid correct arguments: {}", e))?;

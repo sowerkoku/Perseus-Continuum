@@ -30706,6 +30706,33 @@ last_accessed: {}
         };
         self.journal(&event)?;
 
+        // #25 Fase 3 (O2): when the correction refutes a specific dream insight,
+        // record a contradicted event on it. Reuses validate_insight (−3·Δv,
+        // lifecycle → contradicted, journal marker AFTER its own commit). The
+        // #874 no-nesting rule holds: validate_insight draws its own connection
+        // and this runs after the correction journal is committed. O1: session_id
+        // is the idempotency discriminator — require it when refuting.
+        let mut refuted_insight = None;
+        if let Some(raw) = params.refutes_insight_id.as_deref() {
+            let insight_id = raw.trim();
+            if !insight_id.is_empty() {
+                if params.session_id.trim().is_empty() {
+                    return Err(
+                        "correct: refutes_insight_id requires a non-empty session_id (idempotency, O1)"
+                            .into(),
+                    );
+                }
+                let context = format!("perseus_vault_correct refutes insight (correction {id})");
+                refuted_insight = Some(self.validate_insight(
+                    insight_id,
+                    "contradicted",
+                    &context,
+                    &params.session_id,
+                    "correct",
+                )?);
+            }
+        }
+
         Ok(crate::models::CorrectResult {
             entity_id: id,
             journal_id,
@@ -30714,6 +30741,7 @@ last_accessed: {}
             created_at_unix_ms: now,
             agent_id: params.agent_id.clone(),
             workspace_hash: params.workspace_hash.clone(),
+            refuted_insight,
         })
     }
 
@@ -49001,6 +49029,69 @@ pub(crate) mod tests {
         let c1: serde_json::Value = serde_json::from_str(&child1.body_json).unwrap();
         assert_eq!(c1["lifecycle"], "hypothesis");
         assert!((child1.certainty - 0.5).abs() < 1e-9); // no hint, no evidence → 0.5
+    }
+
+    /// #25 Fase 3 (O2): correct with refutes_insight_id records a contradicted
+    /// event on the dream insight (−3·Δv, lifecycle → contradicted) through the
+    /// validate_insight hook (source="correct"). The correction itself is still
+    /// written; the hook runs after the correction journal is committed (#874).
+    #[test]
+    fn correct_refutes_insight_marks_contradicted() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "ci-1", 0.50, "hypothesis", 0, 0);
+        let params: crate::models::CorrectParams = serde_json::from_value(serde_json::json!({
+            "wrong_approach": "assumed X holds",
+            "user_correction": "X was refuted",
+            "task_context": "review",
+            "session_id": "sess-c1",
+            "refutes_insight_id": "ci-1",
+        }))
+        .unwrap();
+        let result = db.correct(&params).unwrap();
+        let ri = result.refuted_insight.expect("hook fired");
+        assert_eq!(ri["lifecycle"], "contradicted");
+        assert_eq!(ri["validation"]["contradicted"], 1);
+        // 0.50 − 3·0.15 = 0.05
+        assert!((ri["certainty"].as_f64().unwrap() - 0.05).abs() < 1e-9);
+        // Persisted on the insight (raw accessor: contradicted is serveability-hidden).
+        let stored = db.get_entity_by_id_raw("ci-1").unwrap().expect("insight");
+        let body: serde_json::Value = serde_json::from_str(&stored.body_json).unwrap();
+        assert_eq!(body["lifecycle"], "contradicted");
+        assert!((stored.certainty - 0.05).abs() < 1e-9);
+    }
+
+    /// #25 Fase 3 (O1): refuting an insight requires a session_id (the
+    /// idempotency discriminator). Empty session_id → clean rejection.
+    #[test]
+    fn correct_refutes_insight_requires_session_id() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "ci-2", 0.50, "hypothesis", 0, 0);
+        let params: crate::models::CorrectParams = serde_json::from_value(serde_json::json!({
+            "wrong_approach": "assumed X",
+            "user_correction": "X wrong",
+            "task_context": "review",
+            "session_id": "",
+            "refutes_insight_id": "ci-2",
+        }))
+        .unwrap();
+        let err = db.correct(&params).unwrap_err();
+        assert!(err.to_string().contains("session_id"), "{err}");
+    }
+
+    /// #25 Fase 3: a plain correction (no refutes_insight_id) is unaffected —
+    /// refuted_insight stays None (backward-compatible).
+    #[test]
+    fn correct_without_refutes_insight_has_no_hook() {
+        let (db, _path) = temp_db();
+        let params: crate::models::CorrectParams = serde_json::from_value(serde_json::json!({
+            "wrong_approach": "assumed X",
+            "user_correction": "X wrong",
+            "task_context": "review",
+            "session_id": "sess-c3",
+        }))
+        .unwrap();
+        let result = db.correct(&params).unwrap();
+        assert!(result.refuted_insight.is_none());
     }
 
     /// #25 (spec #739 Q4a): grandfather — un dream insight previo al feature

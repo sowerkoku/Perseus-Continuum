@@ -2434,6 +2434,47 @@ fn apply_promotion_explanations(items: &mut [Value]) {
     }
 }
 
+/// #25 Fase 3: surface the hypothesis lifecycle + validation tally for
+/// synthesized (dream) insights on recall items. R3 leak harness: expose ONLY
+/// the lifecycle enum + numeric counts (confirmed, contradicted) — never the
+/// validation event's free-text `context` or raw tokens. Grandfather-aware via
+/// insight_lifecycle (legacy dream insights without an explicit lifecycle read
+/// as 'durable'); the tally defaults to {0,0} when absent. Runs while items
+/// and entities are still index-aligned (before the #1048 confirmed prepend).
+fn apply_insight_lifecycle_surfacing(items: &mut [Value], entities: &[crate::models::Entity]) {
+    for (item, entity) in items.iter_mut().zip(entities.iter()) {
+        let body: Value = match serde_json::from_str(&entity.body_json) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if body.get("derivation").and_then(|d| d.as_str()) != Some("dream") {
+            continue;
+        }
+        let lifecycle = crate::db::insight_lifecycle(&entity.body_json);
+        let validation = body
+            .get("validation")
+            .cloned()
+            .unwrap_or_else(|| json!({"confirmed": 0, "contradicted": 0}));
+        if let Some(obj) = item.as_object_mut() {
+            // Canonical surfaced state: grandfather-aware lifecycle + tally.
+            obj.insert("insight_lifecycle".to_string(), json!(lifecycle.clone()));
+            obj.insert("validation".to_string(), validation.clone());
+            // State label in why_served — R3: enum + numeric counts only.
+            if let Some(why) = obj.get_mut("why_served").and_then(|w| w.as_object_mut()) {
+                why.insert("insight_lifecycle".to_string(), json!(lifecycle));
+                why.insert(
+                    "validation_confirmed".to_string(),
+                    validation.get("confirmed").cloned().unwrap_or(json!(0)),
+                );
+                why.insert(
+                    "validation_contradicted".to_string(),
+                    validation.get("contradicted").cloned().unwrap_or(json!(0)),
+                );
+            }
+        }
+    }
+}
+
 fn recall_query_has_searchable_term(query: &str) -> bool {
     query
         .split_whitespace()
@@ -2907,6 +2948,9 @@ pub fn handle_recall(db: &Database, args: Value) -> Result<String, String> {
     let mut items_expanded: Vec<serde_json::Value> =
         entities.iter().map(|e| e.to_json_expanded()).collect();
     apply_promotion_explanations(&mut items_expanded);
+    // #25 Fase 3: hypothesis lifecycle + validation tally on synthesized items
+    // (enum + counts only — R3). Placed here while items/entities are aligned.
+    apply_insight_lifecycle_surfacing(&mut items_expanded, &entities);
 
     // #1048: confirmed query key — an identical repeat of a query that was
     // successfully repaired (report_success) serves its confirmed entities
@@ -14360,6 +14404,10 @@ pub struct CorrectArgs {
     /// host's identity on the correction entity, journal event, or tombstone.
     #[serde(default)]
     pub requesting_agent_id: String,
+    /// #25 Fase 3 (O2): optional dream-insight id this correction refutes.
+    /// Triggers the contradicted-event hook in perseus_vault_correct.
+    #[serde(default)]
+    pub refutes_insight_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -14511,6 +14559,7 @@ pub fn handle_correct(db: &Database, args: Value) -> Result<String, String> {
         evidence: a.evidence,
         workspace_hash: a.workspace_hash,
         agent_id: author_agent_id,
+        refutes_insight_id: a.refutes_insight_id,
     };
 
     let result = db
@@ -22742,6 +22791,65 @@ mod tests {
         assert_eq!(why["promotion_state"], json!("observation"));
         assert_eq!(why["support_count"], json!(1));
         assert_eq!(why["source_evidence_ids"], json!(["mem-episode"]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #25 Fase 3: recall surfaces the hypothesis lifecycle + validation tally
+    /// for synthesized (dream) insights — enum + numeric counts — with a
+    /// why_served state label (R3: no free-text context, no raw tokens).
+    #[test]
+    fn recall_surfaces_insight_lifecycle_and_tally() {
+        let (db, path) = temp_db();
+        handle_remember(&db, serde_json::json!({
+            "category": "insight",
+            "key": "sl-1",
+            "body_json": "{\"content\":\"zebra rollout hypothesis\",\"derivation\":\"dream\",\"lifecycle\":\"validating\",\"validation\":{\"confirmed\":2,\"contradicted\":1}}"
+        })).unwrap();
+        let out = handle_recall(&db, serde_json::json!({"query": "zebra rollout"})).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "{v}");
+        let item = &items[0];
+        assert_eq!(item["insight_lifecycle"], "validating");
+        assert_eq!(item["validation"]["confirmed"], 2);
+        assert_eq!(item["validation"]["contradicted"], 1);
+        let why = &item["why_served"];
+        assert_eq!(why["insight_lifecycle"], "validating");
+        assert_eq!(why["validation_confirmed"], 2);
+        assert_eq!(why["validation_contradicted"], 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #25 Fase 3 (R3 leak harness): a validation event's free-text context and
+    /// raw tokens must NEVER surface in recall / why_served — only the lifecycle
+    /// enum + numeric counts are exposed.
+    #[test]
+    fn recall_insight_surfacing_does_not_leak_validate_context() {
+        let (db, path) = temp_db();
+        handle_remember(&db, serde_json::json!({
+            "category": "insight",
+            "key": "lk-1",
+            "body_json": "{\"content\":\"leak probe hypothesis\",\"derivation\":\"dream\",\"lifecycle\":\"hypothesis\",\"validation\":{\"confirmed\":0,\"contradicted\":0}}"
+        })).unwrap();
+        // Resolve the generated insight id via recall.
+        let out0 = handle_recall(&db, serde_json::json!({"query": "leak probe"})).unwrap();
+        let v0: Value = serde_json::from_str(&out0).unwrap();
+        let insight_id = v0["items"][0]["id"].as_str().unwrap().to_string();
+        // Record a validation event carrying a distinctive SECRET free-text context.
+        db.validate_insight(&insight_id, "confirmed", "SECRET-CONTEXT-TOKEN-xyz789", "sess-lk", "perseus")
+            .unwrap();
+        let out = handle_recall(&db, serde_json::json!({"query": "leak probe"})).unwrap();
+        // R3: the secret context must not appear anywhere in the recall output.
+        assert!(
+            !out.contains("SECRET-CONTEXT-TOKEN-xyz789"),
+            "leak harness: validate context leaked into recall output"
+        );
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let item = &v["items"][0];
+        // Only the enum + counts are surfaced (confirmed event: hypothesis → validating).
+        assert_eq!(item["insight_lifecycle"], "validating");
+        let why_str = serde_json::to_string(&item["why_served"]).unwrap();
+        assert!(!why_str.contains("SECRET-CONTEXT-TOKEN-xyz789"));
         let _ = std::fs::remove_file(&path);
     }
 

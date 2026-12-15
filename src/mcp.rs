@@ -7064,6 +7064,10 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
           "type": "string",
           "default": "",
           "description": "#855 host identity (stamped by the MCP transport). When present, it is authoritative: the correction entity, journal event, and tombstone attribute the host, not any model-supplied agent_id."
+        },
+        "refutes_insight_id": {
+          "type": "string",
+          "description": "#25 Fase 3 (O2): optional dream-insight id this correction refutes. When supplied (with a non-empty session_id), records a contradicted event on that insight (lifecycle \u2192 contradicted, \u22123\u00b7\u0394v certainty, journal marker). Backward-compatible: omit for a plain correction."
         }
       },
       "required": [
@@ -7099,6 +7103,10 @@ fn tool_registry_base() -> &'static Vec<serde_json::Value> {
         },
         "created_at_unix_ms": {
           "type": "integer"
+        },
+        "refuted_insight": {
+          "type": "object",
+          "description": "#25 Fase 3 (O2): present when refutes_insight_id was supplied \u2014 the contradicted-event result on that insight (insight_id, lifecycle, certainty, validation tally, transitioned, idempotent_replay)."
         }
       }
     },

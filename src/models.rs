@@ -2437,6 +2437,12 @@ pub struct CorrectParams {
     /// Agent that authored the correction (stamped on the tombstone).
     #[serde(default)]
     pub agent_id: String,
+    /// #25 Fase 3 (O2): optional dream-insight id this correction refutes.
+    /// When present (and session_id is non-empty — O1 idempotency), records a
+    /// contradicted event on that insight (lifecycle → contradicted, −3·Δv,
+    /// journal marker). Backward-compatible: absent/None = no insight hook.
+    #[serde(default)]
+    pub refutes_insight_id: Option<String>,
 }
 
 /// Result from perseus_vault_correct.
@@ -2454,6 +2460,11 @@ pub struct CorrectResult {
     /// #855: the workspace scope persisted on the correction entity and its
     /// journal event. Empty = global/legacy.
     pub workspace_hash: String,
+    /// #25 Fase 3 (O2): result of the contradicted-event hook when
+    /// `refutes_insight_id` was supplied (validate_insight output). None when
+    /// the correction did not reference an insight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuted_insight: Option<serde_json::Value>,
 }
 
 /// Parameters for the perseus_vault_synthesize tool — LLM-driven session synthesis.

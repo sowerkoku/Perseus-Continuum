@@ -118,6 +118,29 @@ pub fn entity_expiry_ms(body_json: &str) -> Option<i64> {
     }
 }
 
+/// #25 (spec #739 S1/S7.1): lifecycle state of a synthesized (dream) insight.
+///
+/// New synthesized insights enter the hypothesis lifecycle at `hypothesis`
+/// (set in the dream body). Dream insights written *before* the lifecycle
+/// feature carry no `lifecycle` field; they are grandfathered to `durable`
+/// (no validation event history), so this defaults to `durable` when the
+/// field is absent. Fase 2 (`perseus_vault_validate`) drives the
+/// hypothesis -> validating -> durable transitions (+ contradicted/split).
+// Consumed by perseus_vault_validate (Fase 2) and recall/serving
+// surfacing (Fase 3); allow(dead_code) keeps the Fase 1 build
+// warning-free until those land.
+#[allow(dead_code)]
+pub fn insight_lifecycle(body_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body_json)
+        .ok()
+        .and_then(|v| {
+            v.get("lifecycle")
+                .and_then(|l| l.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "durable".to_string())
+}
+
 /// #868: evidence relationships marking a link as "derived content cites its
 /// source" (mirrors claim_card.rs EVIDENCE_RELS and beliefs.rs).
 const ERASE_EVIDENCE_RELS: [&str; 3] = ["evidence_for", "derived_from", "promoted_to"];
@@ -25130,6 +25153,13 @@ impl Database {
                             "source_category": category,
                             "derived": true,
                             "derivation": "dream",
+                            // #25 (spec #739 S1): synthesized insights enter the
+                            // hypothesis lifecycle as `hypothesis` (initial state);
+                            // perseus_vault_validate (Fase 2) moves them toward `durable`.
+                            "lifecycle": "hypothesis",
+                            // #25 (spec #739 S2): validation tally, kept separate from the
+                            // follow-based usefulness efficacy (which lives on the row).
+                            "validation": {"confirmed": 0, "contradicted": 0},
                             // #741 WP-1: record the steering question on the
                             // derived insight so provenance carries what it was
                             // asked to address (null when unsteered).
@@ -30200,6 +30230,349 @@ last_accessed: {}
             cross_scope_skipped_existing: 0,
         })
     }
+    /// #25 (spec #739 §5/§3/§1): predictive validation of a synthesized (dream)
+    /// insight. Records a confirmation or refutation event, updates the
+    /// validation tally and certainty (asymmetric: confirmed +Δv, contradicted
+    /// −3·Δv, clamped to [0,1]), and drives the hypothesis lifecycle.
+    ///
+    /// Idempotent by (insight_id, session_id, outcome): a retried call does not
+    /// double-count. `session_id` is REQUIRED (O1) so the idempotency key has a
+    /// stable discriminator. `contradicted` is TERMINAL (O5): once contradicted
+    /// the insight is excluded from serving (O6) and can only be branched again
+    /// via revise → split; there is no automatic re-promotion.
+    ///
+    /// Atomicity (O9, adapted to the repo journal discipline #874): the entity
+    /// state change (tally + certainty + lifecycle) is one audited write
+    /// transaction; the journal observation marker is written AFTER the commit
+    /// on the held connection (the journal must not nest inside a write tx).
+    pub fn validate_insight(
+        &self,
+        insight_id: &str,
+        outcome: &str,
+        context: &str,
+        session_id: &str,
+        source: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        // O1: session_id required — the idempotency key needs a stable
+        // discriminator; without it a retry cannot be told from a new event.
+        if session_id.trim().is_empty() {
+            return Err("validate: session_id is required (idempotency key)".into());
+        }
+        if outcome != "confirmed" && outcome != "contradicted" {
+            return Err(format!(
+                "validate: outcome must be 'confirmed' or 'contradicted', got '{outcome}'"
+            ).into());
+        }
+        let delta_v: f64 = 0.15; // §3: confirmed +Δv, contradicted −3·Δv
+        let conn = self.conn()?;
+
+        // Idempotency (§5/O1): if this (insight, session, outcome) was already
+        // recorded, return the current state without double-counting.
+        let existing: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM journal WHERE entity_id = ?1 AND event_type = 'observation'
+             AND json_extract(acted_json, '$.validate_outcome') = ?2
+             AND json_extract(acted_json, '$.validate_session_id') = ?3",
+            params![insight_id, outcome, session_id],
+            |r| r.get(0),
+        )?;
+        if existing > 0 {
+            let (body_json, certainty): (String, f64) = conn.query_row(
+                "SELECT body_json, certainty FROM entities WHERE id = ?1 AND archived = 0",
+                params![insight_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let body: serde_json::Value = serde_json::from_str(&body_json)?;
+            return Ok(serde_json::json!({
+                "insight_id": insight_id,
+                "lifecycle": insight_lifecycle(&body_json),
+                "certainty": certainty,
+                "validation": body.get("validation").cloned()
+                    .unwrap_or_else(|| serde_json::json!({"confirmed": 0, "contradicted": 0})),
+                "transitioned": false,
+                "idempotent_replay": true,
+            }));
+        }
+
+        // Load the insight (read; the dream/lifecycle guards run before any write).
+        let (category, key, body_json, certainty): (String, String, String, f64) = conn
+            .query_row(
+                "SELECT category, key, body_json, certainty FROM entities
+                 WHERE id = ?1 AND archived = 0",
+                params![insight_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|_| format!("validate: insight not found or archived: {insight_id}"))?;
+
+        let body: serde_json::Value = serde_json::from_str(&body_json)
+            .map_err(|e| format!("validate: malformed body_json: {e}"))?;
+        if body.get("derivation").and_then(|d| d.as_str()) != Some("dream") {
+            return Err("validate: only dream insights (derivation=dream) can be validated".into());
+        }
+        // O8: insight_lifecycle grandfathers legacy dream insights to durable.
+        let lifecycle = insight_lifecycle(&body_json);
+        // O5: contradicted is terminal — reject further validation.
+        if lifecycle == "contradicted" {
+            return Err(
+                "validate: insight is contradicted (terminal); branch with new evidence via revise"
+                    .into(),
+            );
+        }
+
+        // Tally + certainty + lifecycle (§1 transitions, Carlos thresholds, O5/O6).
+        let confirmed = body
+            .get("validation")
+            .and_then(|v| v.get("confirmed"))
+            .and_then(|c| c.as_i64())
+            .unwrap_or(0);
+        let contradicted = body
+            .get("validation")
+            .and_then(|v| v.get("contradicted"))
+            .and_then(|c| c.as_i64())
+            .unwrap_or(0);
+        let (new_confirmed, new_contradicted) = if outcome == "confirmed" {
+            (confirmed + 1, contradicted)
+        } else {
+            (confirmed, contradicted + 1)
+        };
+        let new_certainty = if outcome == "confirmed" {
+            (certainty + delta_v).clamp(0.0, 1.0)
+        } else {
+            (certainty - 3.0 * delta_v).clamp(0.0, 1.0)
+        };
+        let new_lifecycle = if outcome == "contradicted" {
+            // O6: any contradicted event → contradicted (terminal, excluded).
+            "contradicted".to_string()
+        } else if new_certainty >= 0.80 && new_confirmed >= 1 {
+            "durable".to_string()
+        } else if new_confirmed >= 1 {
+            "validating".to_string()
+        } else {
+            lifecycle.clone()
+        };
+        let transitioned = new_lifecycle != lifecycle;
+
+        let mut new_body = body.clone();
+        new_body["validation"] = serde_json::json!({
+            "confirmed": new_confirmed,
+            "contradicted": new_contradicted,
+        });
+        new_body["lifecycle"] = serde_json::json!(new_lifecycle);
+        let new_body_json = serde_json::to_string(&new_body)?;
+
+        // Entity state change: one audited write transaction (atomic, #380).
+        {
+            let tx = Self::audited_write_tx(&conn)?;
+            tx.execute(
+                "UPDATE entities SET body_json = ?1, certainty = ?2 WHERE id = ?3",
+                params![new_body_json, new_certainty, insight_id],
+            )?;
+            tx.commit()?;
+        }
+
+        // Journal observation marker AFTER the commit (#874: the journal draws
+        // its own connection and must not nest inside the write transaction).
+        // R3: free-text `context` lives here (audit trail); recall/why_served
+        // (Fase 3) surfaces only the lifecycle enum + numeric counts.
+        let event = crate::models::JournalEvent {
+            id: format!("jrn-{}", uuid::Uuid::new_v4().simple()),
+            event_type: "observation".to_string(),
+            evaluated_json: "{}".to_string(),
+            acted_json: serde_json::to_string(&serde_json::json!({
+                "validate_outcome": outcome,
+                "validate_session_id": session_id,
+                "context": context,
+                "source": source,
+                "certainty_before": certainty,
+                "certainty_after": new_certainty,
+                "lifecycle_before": lifecycle,
+                "lifecycle_after": new_lifecycle,
+                "confirmed": new_confirmed,
+                "contradicted": new_contradicted,
+            }))?,
+            forward_json: "{}".to_string(),
+            category,
+            key,
+            entity_id: insight_id.to_string(),
+            agent_id: "perseus_vault_validate".to_string(),
+            workspace_hash: String::new(),
+            created_at_unix_ms: now_ms(),
+        };
+        self.journal_with_conn(&conn, &event)?;
+
+        Ok(serde_json::json!({
+            "insight_id": insight_id,
+            "lifecycle": new_lifecycle,
+            "certainty": new_certainty,
+            "validation": {"confirmed": new_confirmed, "contradicted": new_contradicted},
+            "transitioned": transitioned,
+            "idempotent_replay": false,
+        }))
+    }
+
+    /// #25 (spec #739 §4): revise a dream insight by branching it. The parent is
+    /// SUPERSEDED (never deleted): its valid-time period is bounded, status flips
+    /// to 'superseded', and lifecycle → 'split' (terminal). Each child is a fresh
+    /// dream insight (derivation=dream) entering the lifecycle at 'hypothesis'
+    /// with derived_from = [parent + evidence_ids] and certainty re-primed from
+    /// its own evidence (O7: certainty_hint → mean of evidence certainties → 0.5).
+    ///
+    /// Built on the existing supersede + remember machinery (O3): children are
+    /// created first (a failure leaves the parent intact), then the parent is
+    /// bounded in one audited write transaction.
+    pub fn revise_insight(
+        &self,
+        insight_id: &str,
+        children: &serde_json::Value,
+        reason: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let children_arr = children
+            .as_array()
+            .ok_or("revise: children must be a JSON array")?;
+        if children_arr.is_empty() {
+            return Err("revise: at least one child is required".into());
+        }
+
+        // Load the parent (must be a live dream insight, not already split).
+        let (body_json, _certainty): (String, f64) = {
+            let conn = self.conn()?;
+            conn.query_row(
+                "SELECT body_json, certainty FROM entities WHERE id = ?1 AND archived = 0",
+                params![insight_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| format!("revise: insight not found or archived: {insight_id}"))?
+        };
+        let body: serde_json::Value = serde_json::from_str(&body_json)?;
+        if body.get("derivation").and_then(|d| d.as_str()) != Some("dream") {
+            return Err("revise: only dream insights (derivation=dream) can be revised".into());
+        }
+        if insight_lifecycle(&body_json) == "split" {
+            return Err("revise: insight is already split (terminal)".into());
+        }
+
+        let now = now_ms();
+        let mut child_ids: Vec<String> = Vec::new();
+
+        // Create each child first (so a failure here leaves the parent intact).
+        for (i, child) in children_arr.iter().enumerate() {
+            let claim = child
+                .get("claim")
+                .and_then(|c| c.as_str())
+                .ok_or("revise: each child requires a 'claim'")?;
+            let evidence_ids: Vec<String> = child
+                .get("evidence_ids")
+                .and_then(|e| e.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // O7: certainty = certainty_hint → mean of evidence certainties → 0.5.
+            let child_certainty = if let Some(hint) =
+                child.get("certainty_hint").and_then(|c| c.as_f64())
+            {
+                hint.clamp(0.0, 1.0)
+            } else if !evidence_ids.is_empty() {
+                let conn = self.conn()?;
+                let mut sum = 0.0f64;
+                let mut n = 0.0f64;
+                for eid in &evidence_ids {
+                    if let Ok(c) = conn.query_row(
+                        "SELECT certainty FROM entities WHERE id = ?1 AND archived = 0",
+                        params![eid],
+                        |r| r.get::<_, f64>(0),
+                    ) {
+                        sum += c;
+                        n += 1.0;
+                    }
+                }
+                if n > 0.0 {
+                    (sum / n).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            } else {
+                0.5
+            };
+
+            let mut derived_from = vec![insight_id.to_string()];
+            derived_from.extend(evidence_ids.iter().cloned());
+            let child_body = serde_json::json!({
+                "claim": claim,
+                "derivation": "dream",
+                "derived_from": derived_from,
+                "lifecycle": "hypothesis",
+                "validation": {"confirmed": 0, "contradicted": 0},
+                "revise_reason": reason,
+            });
+            let child_id = format!("drm-{}", uuid::Uuid::new_v4().simple());
+            let entity = crate::models::Entity {
+                id: child_id.clone(),
+                category: "insight".to_string(),
+                key: format!("{}-child-{}", insight_id, i),
+                body_json: serde_json::to_string(&child_body)?,
+                status: "active".to_string(),
+                entity_type: "insight".to_string(),
+                tags: vec!["hypothesis".to_string(), "dream".to_string()],
+                decay_score: 1.0,
+                retrieval_count: 0,
+                layer: "working".to_string(),
+                topic_path: String::new(),
+                archived: false,
+                archive_reason: String::new(),
+                links: Vec::new(),
+                verified: false,
+                source: "perseus_vault_revise".to_string(),
+                always_on: false,
+                certainty: child_certainty,
+                workspace_hash: String::new(),
+                agent_id: String::new(),
+                visibility: "private".to_string(),
+                follow_count: 0,
+                miss_count: 0,
+                follow_rate: 0.0,
+                efficacy_status: "unverified".to_string(),
+                epistemic_state: crate::models::default_epistemic_state(),
+                hints: vec![],
+                memory_type: String::new(),
+                embedding: None,
+                _parsed_body: None,
+                created_at_unix_ms: now,
+                last_accessed_unix_ms: now,
+            };
+            self.remember_skip_dedup(&entity)?;
+            child_ids.push(child_id);
+        }
+
+        // Bound the parent: valid_to = now, superseded_by = first child,
+        // status = 'superseded', lifecycle = 'split' (atomic UPDATE, #380).
+        let mut parent_body = body.clone();
+        parent_body["lifecycle"] = serde_json::json!("split");
+        parent_body["revise_reason"] = serde_json::json!(reason);
+        let parent_body_json = serde_json::to_string(&parent_body)?;
+        {
+            let conn = self.conn()?;
+            let tx = Self::audited_write_tx(&conn)?;
+            tx.execute(
+                "UPDATE entities SET valid_to_unix_ms = ?1, superseded_by = ?2,
+                        status = 'superseded', body_json = ?3
+                 WHERE id = ?4",
+                params![
+                    now,
+                    child_ids.first().cloned().unwrap_or_default(),
+                    parent_body_json,
+                    insight_id
+                ],
+            )?;
+            tx.commit()?;
+        }
+
+        Ok(serde_json::json!({
+            "parent": {"id": insight_id, "valid_to": now, "lifecycle": "split", "status": "superseded"},
+            "children": child_ids.iter().map(|id| serde_json::json!({"id": id, "lifecycle": "hypothesis"})).collect::<Vec<_>>(),
+        }))
+    }
     /// Structured correction capture — stores the wrong approach, user correction,
     /// and task context as both an entity and a journal entry.
     pub fn correct(
@@ -30333,6 +30706,33 @@ last_accessed: {}
         };
         self.journal(&event)?;
 
+        // #25 Fase 3 (O2): when the correction refutes a specific dream insight,
+        // record a contradicted event on it. Reuses validate_insight (−3·Δv,
+        // lifecycle → contradicted, journal marker AFTER its own commit). The
+        // #874 no-nesting rule holds: validate_insight draws its own connection
+        // and this runs after the correction journal is committed. O1: session_id
+        // is the idempotency discriminator — require it when refuting.
+        let mut refuted_insight = None;
+        if let Some(raw) = params.refutes_insight_id.as_deref() {
+            let insight_id = raw.trim();
+            if !insight_id.is_empty() {
+                if params.session_id.trim().is_empty() {
+                    return Err(
+                        "correct: refutes_insight_id requires a non-empty session_id (idempotency, O1)"
+                            .into(),
+                    );
+                }
+                let context = format!("perseus_vault_correct refutes insight (correction {id})");
+                refuted_insight = Some(self.validate_insight(
+                    insight_id,
+                    "contradicted",
+                    &context,
+                    &params.session_id,
+                    "correct",
+                )?);
+            }
+        }
+
         Ok(crate::models::CorrectResult {
             entity_id: id,
             journal_id,
@@ -30341,6 +30741,7 @@ last_accessed: {}
             created_at_unix_ms: now,
             agent_id: params.agent_id.clone(),
             workspace_hash: params.workspace_hash.clone(),
+            refuted_insight,
         })
     }
 
@@ -48440,6 +48841,323 @@ pub(crate) mod tests {
         assert_eq!(journaled, 1);
 
         let _ = fs::remove_file(&path);
+    }
+
+    /// #25 Fase 2: seed a dream insight directly (derivation=dream + lifecycle +
+    /// validation tally) so validate/revise can be tested in isolation from dream.
+    fn seed_dream_insight(
+        db: &Database,
+        id: &str,
+        certainty: f64,
+        lifecycle: &str,
+        confirmed: i64,
+        contradicted: i64,
+    ) {
+        let body = serde_json::json!({
+            "claim": format!("test claim {id}"),
+            "derivation": "dream",
+            "lifecycle": lifecycle,
+            "validation": {"confirmed": confirmed, "contradicted": contradicted},
+        });
+        db.conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO entities (id, category, key, body_json, status, type, tags, \
+                 decay_score, retrieval_count, layer, topic_path, archived, archive_reason, \
+                 links, verified, source, certainty, workspace_hash, created_at_unix_ms, \
+                 last_accessed_unix_ms) \
+                 VALUES (?1, 'insight', ?1, ?2, 'active', 'insight', '[]', 1.0, 0, 'working', \
+                 '', 0, '', '[]', 0, 'dream', ?3, '', 0, 0)",
+                params![id, body.to_string(), certainty],
+            )
+            .unwrap();
+    }
+
+    /// #25 (spec #739 §3/§1): a confirmed event raises certainty by Δv=0.15 and
+    /// the confirmation tally; a low-certainty hypothesis moves to `validating`.
+    #[test]
+    fn validate_confirmed_raises_certainty_and_tally() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "vi-1", 0.50, "hypothesis", 0, 0);
+        let res = db
+            .validate_insight("vi-1", "confirmed", "predicted X held", "sess-1", "perseus")
+            .unwrap();
+        assert_eq!(res["lifecycle"], "validating"); // 0.50+0.15=0.65 < 0.80, confirmed=1
+        assert!((res["certainty"].as_f64().unwrap() - 0.65).abs() < 1e-9);
+        assert_eq!(res["validation"]["confirmed"], 1);
+        let stored = db.get_entity("insight", "vi-1").unwrap().expect("persisted");
+        assert!((stored.certainty - 0.65).abs() < 1e-9);
+        let body: serde_json::Value = serde_json::from_str(&stored.body_json).unwrap();
+        assert_eq!(body["lifecycle"], "validating");
+        assert_eq!(body["validation"]["confirmed"], 1);
+    }
+
+    /// #25 (spec #739 §3, O5/O6): a contradicted event lowers certainty by 3·Δv
+    /// and is TERMINAL — a later validate is rejected (branch via revise).
+    #[test]
+    fn validate_contradicted_lowers_certainty_and_is_terminal() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "vi-2", 0.87, "hypothesis", 0, 0);
+        let res = db
+            .validate_insight("vi-2", "contradicted", "predicted Y failed", "sess-1", "perseus")
+            .unwrap();
+        assert_eq!(res["lifecycle"], "contradicted"); // any contradicted event → terminal
+        assert!((res["certainty"].as_f64().unwrap() - 0.42).abs() < 1e-9); // 0.87-0.45
+        // O5: contradicted is terminal — re-validation is rejected.
+        let err = db.validate_insight("vi-2", "confirmed", "retry", "sess-2", "perseus");
+        assert!(err.is_err(), "contradicted insight must reject further validation");
+    }
+
+    /// #25 (spec #739 §1): a confirmed event that reaches certainty ≥ 0.80 with
+    /// ≥ 1 confirmation promotes the insight to `durable`.
+    #[test]
+    fn validate_promotes_to_durable_at_threshold() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "vi-3", 0.70, "validating", 1, 0);
+        // 0.70+0.15=0.85 ≥ 0.80, confirmed=2 ≥ 1 → durable
+        let res = db
+            .validate_insight("vi-3", "confirmed", "strong evidence", "sess-1", "perseus")
+            .unwrap();
+        assert_eq!(res["lifecycle"], "durable");
+        assert!((res["certainty"].as_f64().unwrap() - 0.85).abs() < 1e-9);
+    }
+
+    /// #25 (O1/§5): validate is idempotent by (insight_id, session_id, outcome) —
+    /// a retry does not double-count; a different session is a new event.
+    #[test]
+    fn validate_is_idempotent_by_session_and_outcome() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "vi-4", 0.50, "hypothesis", 0, 0);
+        let r1 = db
+            .validate_insight("vi-4", "confirmed", "first", "sess-1", "perseus")
+            .unwrap();
+        assert_eq!(r1["validation"]["confirmed"], 1);
+        assert_eq!(r1["idempotent_replay"], false);
+        // Retry with the same (insight, session, outcome) → no double-count.
+        let r2 = db
+            .validate_insight("vi-4", "confirmed", "first", "sess-1", "perseus")
+            .unwrap();
+        assert_eq!(r2["validation"]["confirmed"], 1);
+        assert_eq!(r2["idempotent_replay"], true);
+        // A different session is a genuinely new event → counts.
+        let r3 = db
+            .validate_insight("vi-4", "confirmed", "second session", "sess-2", "perseus")
+            .unwrap();
+        assert_eq!(r3["validation"]["confirmed"], 2);
+    }
+
+    /// #25 (O1): session_id is REQUIRED — an empty one is rejected (the
+    /// idempotency key needs a stable discriminator).
+    #[test]
+    fn validate_requires_session_id() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "vi-5", 0.50, "hypothesis", 0, 0);
+        let err = db.validate_insight("vi-5", "confirmed", "test", "", "perseus");
+        assert!(err.is_err(), "empty session_id must be rejected");
+    }
+
+    /// #25: validate only applies to dream insights (derivation=dream).
+    #[test]
+    fn validate_rejects_non_dream() {
+        let (db, _path) = temp_db();
+        db.conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO entities (id, category, key, body_json, status, type, tags, \
+                 decay_score, retrieval_count, layer, topic_path, archived, archive_reason, \
+                 links, verified, source, certainty, workspace_hash, created_at_unix_ms, \
+                 last_accessed_unix_ms) \
+                 VALUES ('vi-6', 'insight', 'vi-6', '{\"claim\":\"x\"}', 'active', 'insight', \
+                 '[]', 1.0, 0, 'working', '', 0, '', '[]', 0, 'agent', 0.5, '', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let err = db.validate_insight("vi-6", "confirmed", "test", "sess-1", "perseus");
+        assert!(err.is_err(), "non-dream entity must be rejected");
+    }
+
+    /// #25 (spec #739 §4, O3/O7): revise supersedes the parent (never deletes it:
+    /// status='superseded', lifecycle='split', valid_to bounded) and creates
+    /// hypothesis-stage children with derived_from + re-primed certainty.
+    ///
+    /// The parent is verified via `get_entity_by_id_raw`: get_entity (and every
+    /// public reader) hides non-active/draft rows by design (#882 serveability —
+    /// superseded is audit state, never public body material), so a superseded
+    /// parent is preserved-but-not-directly-readable, exactly as intended.
+    ///
+    /// Children use clearly distinct claims: near-duplicate children would be
+    /// held by the #874 interference gate (a real revise branches into distinct
+    /// refinements, so distinct claims reflect the production path).
+    #[test]
+    fn revise_supersedes_parent_and_creates_hypothesis_children() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "vr-1", 0.87, "durable", 2, 0);
+        let children = serde_json::json!([
+            {"claim": "Reactor pressure spikes correlate with coolant valve lag", "evidence_ids": [], "certainty_hint": 0.6},
+            {"claim": "The telemetry gap traces to a failing lox bus transceiver", "evidence_ids": []},
+        ]);
+        let res = db.revise_insight("vr-1", &children, "testing branch").unwrap();
+
+        // Parent preserved (never deleted): superseded + split, via the raw
+        // accessor (get_entity hides superseded rows by serveability design).
+        let parent = db
+            .get_entity_by_id_raw("vr-1")
+            .unwrap()
+            .expect("parent preserved (raw lookup)");
+        assert_eq!(parent.status, "superseded");
+        let pbody: serde_json::Value = serde_json::from_str(&parent.body_json).unwrap();
+        assert_eq!(pbody["lifecycle"], "split");
+
+        // Two children created (active → visible via get_entity).
+        assert_eq!(res["children"].as_array().unwrap().len(), 2);
+        let child0 = db
+            .get_entity("insight", "vr-1-child-0")
+            .unwrap()
+            .expect("child 0");
+        let c0: serde_json::Value = serde_json::from_str(&child0.body_json).unwrap();
+        assert_eq!(c0["lifecycle"], "hypothesis");
+        assert_eq!(c0["derivation"], "dream");
+        assert!(c0["derived_from"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("vr-1")));
+        assert!((child0.certainty - 0.6).abs() < 1e-9); // certainty_hint
+        let child1 = db
+            .get_entity("insight", "vr-1-child-1")
+            .unwrap()
+            .expect("child 1");
+        let c1: serde_json::Value = serde_json::from_str(&child1.body_json).unwrap();
+        assert_eq!(c1["lifecycle"], "hypothesis");
+        assert!((child1.certainty - 0.5).abs() < 1e-9); // no hint, no evidence → 0.5
+    }
+
+    /// #25 Fase 3 (O2): correct with refutes_insight_id records a contradicted
+    /// event on the dream insight (−3·Δv, lifecycle → contradicted) through the
+    /// validate_insight hook (source="correct"). The correction itself is still
+    /// written; the hook runs after the correction journal is committed (#874).
+    #[test]
+    fn correct_refutes_insight_marks_contradicted() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "ci-1", 0.50, "hypothesis", 0, 0);
+        let params: crate::models::CorrectParams = serde_json::from_value(serde_json::json!({
+            "wrong_approach": "assumed X holds",
+            "user_correction": "X was refuted",
+            "task_context": "review",
+            "session_id": "sess-c1",
+            "refutes_insight_id": "ci-1",
+        }))
+        .unwrap();
+        let result = db.correct(&params).unwrap();
+        let ri = result.refuted_insight.expect("hook fired");
+        assert_eq!(ri["lifecycle"], "contradicted");
+        assert_eq!(ri["validation"]["contradicted"], 1);
+        // 0.50 − 3·0.15 = 0.05
+        assert!((ri["certainty"].as_f64().unwrap() - 0.05).abs() < 1e-9);
+        // Persisted on the insight (raw accessor: contradicted is serveability-hidden).
+        let stored = db.get_entity_by_id_raw("ci-1").unwrap().expect("insight");
+        let body: serde_json::Value = serde_json::from_str(&stored.body_json).unwrap();
+        assert_eq!(body["lifecycle"], "contradicted");
+        assert!((stored.certainty - 0.05).abs() < 1e-9);
+    }
+
+    /// #25 Fase 3 (O1): refuting an insight requires a session_id (the
+    /// idempotency discriminator). Empty session_id → clean rejection.
+    #[test]
+    fn correct_refutes_insight_requires_session_id() {
+        let (db, _path) = temp_db();
+        seed_dream_insight(&db, "ci-2", 0.50, "hypothesis", 0, 0);
+        let params: crate::models::CorrectParams = serde_json::from_value(serde_json::json!({
+            "wrong_approach": "assumed X",
+            "user_correction": "X wrong",
+            "task_context": "review",
+            "session_id": "",
+            "refutes_insight_id": "ci-2",
+        }))
+        .unwrap();
+        let err = db.correct(&params).unwrap_err();
+        assert!(err.to_string().contains("session_id"), "{err}");
+    }
+
+    /// #25 Fase 3: a plain correction (no refutes_insight_id) is unaffected —
+    /// refuted_insight stays None (backward-compatible).
+    #[test]
+    fn correct_without_refutes_insight_has_no_hook() {
+        let (db, _path) = temp_db();
+        let params: crate::models::CorrectParams = serde_json::from_value(serde_json::json!({
+            "wrong_approach": "assumed X",
+            "user_correction": "X wrong",
+            "task_context": "review",
+            "session_id": "sess-c3",
+        }))
+        .unwrap();
+        let result = db.correct(&params).unwrap();
+        assert!(result.refuted_insight.is_none());
+    }
+
+    /// #25 (spec #739 Q4a): grandfather — un dream insight previo al feature
+    /// de lifecycle no trae el campo `lifecycle`; debe resolverse como `durable`
+    /// (sin degradar conocimiento asentado). Cuerpo malformed/empty => `durable`
+    /// (fail-safe, nunca paniquea).
+    #[test]
+    fn insight_lifecycle_grandfathers_legacy_dream_to_durable() {
+        assert_eq!(
+            insight_lifecycle(r#"{"derivation":"dream","summary":"legacy"}"#),
+            "durable"
+        );
+        assert_eq!(insight_lifecycle("not json"), "durable");
+        assert_eq!(insight_lifecycle(""), "durable");
+    }
+
+    /// #25: los estados de lifecycle explicitos se leen verbatim (hypothesis /
+    /// validating / durable / contradicted / split).
+    #[test]
+    fn insight_lifecycle_reads_explicit_states() {
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"hypothesis"}"#),
+            "hypothesis"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"validating"}"#),
+            "validating"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"durable"}"#),
+            "durable"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"contradicted"}"#),
+            "contradicted"
+        );
+        assert_eq!(
+            insight_lifecycle(r#"{"lifecycle":"split"}"#),
+            "split"
+        );
+    }
+
+    /// #25 (spec #739 S1): un dream insight recién sintetizado entra al lifecycle
+    /// como `hypothesis` con tally de validación en cero (separado de la eficacia
+    /// seguidora). Round-trip del body_json: persiste + se deserializa con los
+    /// campos de lifecycle intactos.
+    #[test]
+    fn dream_insight_starts_as_hypothesis_with_zero_validation_tally() {
+        let (db, _path) = temp_db();
+        seed_deploy_cluster(&db);
+        let stub = |_prompt: &str| -> Result<String, String> {
+            Ok(r#"{"insights":[{"insight_type":"pattern","summary":"user runs migrations before restarts","confidence":0.9,"supported_by":[0,1,2]}]}"#.to_string())
+        };
+        let report = db.dream_with_llm(&dream_params("episodes"), &stub).unwrap();
+        assert_eq!(report.insights_written, 1);
+        let ins = &report.insights[0];
+        let stored = db
+            .get_entity("insight", &ins.key)
+            .unwrap()
+            .expect("insight entity must be persisted");
+        let body: serde_json::Value = serde_json::from_str(&stored.body_json).unwrap();
+        assert_eq!(body["lifecycle"], serde_json::json!("hypothesis"));
+        assert_eq!(body["validation"]["confirmed"], serde_json::json!(0));
+        assert_eq!(body["validation"]["contradicted"], serde_json::json!(0));
+        // El helper de grandfather concuerda sobre un body hypothesis recién creado.
+        assert_eq!(insight_lifecycle(&stored.body_json), "hypothesis");
     }
 
     #[test]

@@ -1483,6 +1483,21 @@ SCHEMAS = json.loads(r"""[
   }
  }
 ]""")
+
+# Boolean fields per tool, derived from the schemas themselves (never
+# hardcoded): the Hermes gateway delivers tool arguments as strings —
+# including booleans ("True"/"False") — and the vault server rejects
+# them with "invalid type: string \"True\", expected a boolean"
+# (observed 2027-01-01: every include_conflict_flags / validity recall
+# died as {"success": false, "count": 0}).
+_BOOL_FIELDS = {
+    t["name"]: frozenset(
+        k for k, v in (t.get("inputSchema") or {}).get("properties", {}).items()
+        if isinstance(v, dict) and v.get("type") == "boolean")
+    for t in SCHEMAS
+}
+
+
 class PerseusVaultProvider(CheckpointMixin, SessionDistillMixin,
                              MemoryProvider):
     """Perseus Vault memory provider via MCP HTTP with lifecycle hooks."""
@@ -1892,6 +1907,16 @@ class PerseusVaultProvider(CheckpointMixin, SessionDistillMixin,
                 v = call_args.get(num_key)
                 if isinstance(v, str) and v.strip().lstrip("-").isdigit():
                     call_args[num_key] = int(v)
+            # Boolean coercion (same string-args class as the numeric block
+            # above): "true"/"false" strings are coerced ONLY for fields the
+            # tool's own schema declares boolean (_BOOL_FIELDS, derived from
+            # SCHEMAS); real bools pass through untouched and string-typed
+            # fields are never coerced, so a legitimate "true" value on a
+            # string field stays a string.
+            for bool_key in _BOOL_FIELDS.get(tool_name, ()):
+                v = call_args.get(bool_key)
+                if isinstance(v, str) and v.strip().lower() in ("true", "false"):
+                    call_args[bool_key] = v.strip().lower() == "true"
             # Read tools always carry a bounded limit: the server's recall
             # ranks and governance-checks every match before applying the
             # limit, so an unbounded recall can run for minutes (observed

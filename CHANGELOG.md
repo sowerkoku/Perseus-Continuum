@@ -6,6 +6,13 @@ All notable changes to Perseus Vault are documented here. This project adheres t
 ## [Unreleased]
 
 ### Fixed
+- **Hermes plugin: gateway string booleans coerced (#32).** The Hermes
+  gateway delivers boolean tool arguments as strings (`"True"/"False"`);
+  the provider now coerces them for schema-declared boolean fields, so
+  `include_conflict_flags` / `validity_annotate` / `include_outcome`
+  recalls work end-to-end (previously the server rejected them with
+  `invalid type: string "True", expected a boolean`). Fail-first test
+  suite included; shipped in integration v0.5.0.
 - **Release/public-contract reconciliation.** Corrective release `2.23.1`
   aligns the Cargo package, lockfile, MCP manifest, OCI identifier, and
   source-derived tool registry. The release workflow now checks
